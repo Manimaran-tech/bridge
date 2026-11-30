@@ -13,7 +13,7 @@
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](http://makeapullrequest.com)
 
 <p align="center">
-  <a href="./README.md">English</a> | <b>简体中文</b>
+  <a href="./README.md">English</a> | <b>简体中文</b> | <a href="./README_hi.md">हिन्दी</a>
 </p>
 
 <p align="center">
