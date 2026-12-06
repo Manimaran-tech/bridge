@@ -33,6 +33,7 @@ const {
   formatHostPort,
   choosePort: resolveBridgePort
 } = require('./cli-port');
+const { ensureCloudflaredBinary } = require('./cloudflared');
 
 // Lando Norris Signature LN4 Palette (#D2FF00 + Charcoal Grays)
 const C = {
@@ -239,85 +240,6 @@ async function runSetup() {
   process.stdout.write(`\n  ${C.voltBold}✓ [SAVED]${C.reset} ${C.white}Bridge will use ${C.cyanBold}${publicUrl}/mcp${C.reset}${C.white}.${C.reset}\n`);
   const startCmd = cliOptions.explicitPort ? `bridge . --port ${cliOptions.port}` : 'bridge .';
   process.stdout.write(`  ${C.slate}Start it with: ${C.white}${startCmd}${C.reset}\n\n`);
-}
-
-function getCloudflaredDownloadUrl() {
-  const platform = process.platform;
-  const arch = process.arch;
-
-  if (platform === 'win32') {
-    return 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe';
-  } else if (platform === 'darwin') {
-    return arch === 'arm64'
-      ? 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64'
-      : 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64';
-  } else if (platform === 'linux') {
-    return arch === 'arm64'
-      ? 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64'
-      : 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64';
-  }
-  return null;
-}
-
-function downloadBinaryWithRedirects(url, destPath) {
-  return new Promise((resolve, reject) => {
-    function get(currentUrl) {
-      https.get(currentUrl, (res) => {
-        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          get(res.headers.location);
-          return;
-        }
-        if (res.statusCode !== 200) {
-          reject(new Error(`Failed to download binary: HTTP ${res.statusCode}`));
-          return;
-        }
-        const fileStream = fs.createWriteStream(destPath);
-        res.pipe(fileStream);
-        fileStream.on('finish', () => {
-          fileStream.close(() => resolve(destPath));
-        });
-        fileStream.on('error', reject);
-      }).on('error', reject);
-    }
-    get(url);
-  });
-}
-
-async function ensureCloudflaredBinary() {
-  const exeName = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared';
-  // 1. Local directory check
-  const localPath = path.join(scriptDir, exeName);
-  if (fs.existsSync(localPath)) return localPath;
-
-  // 2. System PATH check
-  try {
-    const cmd = process.platform === 'win32' ? 'where.exe cloudflared' : 'which cloudflared';
-    const found = execSync(cmd, { stdio: 'pipe' }).toString().trim().split(/\r?\n/)[0].trim();
-    if (found && fs.existsSync(found)) return found;
-  } catch (e) {}
-
-  // 3. User cache directory (~/.bridge/bin/)
-  const userBridgeDir = path.join(os.homedir(), '.bridge', 'bin');
-  const cachedPath = path.join(userBridgeDir, exeName);
-  if (fs.existsSync(cachedPath)) return cachedPath;
-
-  // 4. Download on-demand (one-time setup for new machines)
-  if (!fs.existsSync(userBridgeDir)) {
-    fs.mkdirSync(userBridgeDir, { recursive: true });
-  }
-
-  const downloadUrl = getCloudflaredDownloadUrl();
-  if (!downloadUrl) {
-    throw new Error(`Unsupported platform: ${process.platform} (${process.arch})`);
-  }
-
-  process.stdout.write(`\n  ${C.voltBold}● [FIRST RUN]${C.reset} ${C.white}Installing Cloudflare tunnel binary for ${process.platform}-${process.arch}...${C.reset}\n`);
-  await downloadBinaryWithRedirects(downloadUrl, cachedPath);
-  if (process.platform !== 'win32') {
-    fs.chmodSync(cachedPath, 0o755);
-  }
-  process.stdout.write(`  ${C.voltBold}✓ [READY]${C.reset} ${C.white}Tunnel binary installed successfully!${C.reset}\n\n`);
-  return cachedPath;
 }
 
 // ---- Adaptive layout helpers ----
@@ -3315,15 +3237,16 @@ async function startBridge() {
 
   // Step 3: Pick the port (only a stale Bridge server is ever stopped to free it)
   const useNamedTunnel = Boolean(bridgeConfig.tunnelToken);
-  // Paint a frame right away so the screen is never blank while the port and tunnel are set up.
-  {
+  const paintStartupFrame = (statusLine) => {
     const out = [];
     renderAsciiHeaderToOut(out, `${C.bgVolt} STARTING BRIDGE ${C.reset}`);
-    out.push(`  ${C.voltBold}●${C.reset} ${C.white}Preparing local server for ${C.voltBold}${path.basename(activeProjectDir) || activeProjectDir}${C.white}...${C.reset}`);
+    out.push(statusLine);
     while (out.length < getRows() - 1) out.push('');
     out.push(`${C.voltBold}${'━'.repeat(getFrameWidth())}${C.reset}`);
     paintFrame(out);
-  }
+  };
+  // Paint a frame right away so the screen is never blank while the port and tunnel are set up.
+  paintStartupFrame(`  ${C.voltBold}●${C.reset} ${C.white}Preparing local server for ${C.voltBold}${path.basename(activeProjectDir) || activeProjectDir}${C.white}...${C.reset}`);
   let portOwnersCache = null;
   const portResult = await resolveBridgePort({
     basePort: cliOptions.port,
@@ -3374,12 +3297,31 @@ async function startBridge() {
     setFlash(`  ${C.cyanBold}● [CUSTOM PORT]${C.reset} ${C.white}Named tunnel expects Cloudflare Public Hostname → ${C.cyanBold}http://localhost:${bridgePort}${C.reset}`, 8000);
   }
 
-  // Step 4: Start MCP Server in background (supervised: restarted automatically if it crashes)
+  // Step 4: Resolve the Cloudflare binary before starting the MCP server.
+  // A failed first-run install should not leave the supervised server running.
+  isEstablishingTunnel = true;
+  let activeCloudflaredBin;
+  try {
+    activeCloudflaredBin = await ensureCloudflaredBinary({
+      scriptDir,
+      onStatus: (message) => paintStartupFrame(`  ${C.voltBold}●${C.reset} ${C.white}${message}${C.reset}`)
+    });
+  } catch (err) {
+    isEstablishingTunnel = false;
+    process.stdout.write('\x1b[?1000l\x1b[?1006l\x1b[?7h\x1b[?1049l\x1b[?25h');
+    if (process.stdin.isTTY) {
+      try { process.stdin.setRawMode(false); } catch (e) {}
+    }
+    process.stdin.pause();
+    console.error('\n' + C.redBold + '● [CLOUDFLARED ERROR] ' + C.reset + `Could not install cloudflared: ${err.message}\n`);
+    process.exit(1);
+    return;
+  }
+
+  // Step 5: Start MCP Server in background (supervised: restarted automatically if it crashes)
   startServerProcess();
 
-  // Step 5: Start Cloudflare Tunnel (token mode uses a fixed public URL)
-  isEstablishingTunnel = true;
-  const activeCloudflaredBin = await ensureCloudflaredBinary();
+  // Step 6: Start Cloudflare Tunnel (token mode uses a fixed public URL)
 
   // Do not let an unrelated TUNNEL_TOKEN from the machine leak into Bridge's
   // tunnel. Bridge uses only the token saved by `bridge setup`.
