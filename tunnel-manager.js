@@ -15,8 +15,13 @@ const DEFAULT_STOP_TIMEOUT_MS = 2500;
 const DEFAULT_BACKOFF_BASE_MS = 1000;
 const DEFAULT_BACKOFF_MAX_MS = 30000;
 const DEFAULT_HEALTHY_RESET_MS = 60000;
+const DEFAULT_NAMED_TUNNEL_READY_DELAY_MS = 1800;
+const MAX_TIMER_DELAY_MS = 2147483647;
+const MAX_HEALTH_INTERVAL_SEC = Math.floor(MAX_TIMER_DELAY_MS / 1000);
 
 const TRYCLOUDFLARE_URL_RE = /https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com(?=[^a-zA-Z0-9.-]|$)/;
+const NAMED_TUNNEL_CONNECTED_RE = /Registered tunnel connection/i;
+const failedSpawnChildren = new WeakSet();
 
 function computeTunnelBackoffMs(attempt, baseMs = DEFAULT_BACKOFF_BASE_MS, maxMs = DEFAULT_BACKOFF_MAX_MS) {
   const n = Math.max(1, Number(attempt) || 1);
@@ -74,9 +79,17 @@ function parseTunnelCliOptions(argv = [], env = process.env) {
   if (disableHealthCheck) {
     tunnelHealthIntervalMs = 0;
   } else if (cliHealthIntervalRaw !== null) {
-    tunnelHealthIntervalMs = parseNonNegativeInt(cliHealthIntervalRaw, '--tunnel-health-interval') * 1000;
+    const seconds = parseNonNegativeInt(cliHealthIntervalRaw, '--tunnel-health-interval');
+    if (seconds > MAX_HEALTH_INTERVAL_SEC) {
+      throw new Error(`Invalid value for --tunnel-health-interval: must not exceed ${MAX_HEALTH_INTERVAL_SEC} seconds.`);
+    }
+    tunnelHealthIntervalMs = seconds * 1000;
   } else if (env && env.BRIDGE_TUNNEL_HEALTH_INTERVAL_MS !== undefined && String(env.BRIDGE_TUNNEL_HEALTH_INTERVAL_MS).trim() !== '') {
-    tunnelHealthIntervalMs = parseNonNegativeInt(env.BRIDGE_TUNNEL_HEALTH_INTERVAL_MS, 'BRIDGE_TUNNEL_HEALTH_INTERVAL_MS');
+    const ms = parseNonNegativeInt(env.BRIDGE_TUNNEL_HEALTH_INTERVAL_MS, 'BRIDGE_TUNNEL_HEALTH_INTERVAL_MS');
+    if (ms > MAX_TIMER_DELAY_MS) {
+      throw new Error(`Invalid value for BRIDGE_TUNNEL_HEALTH_INTERVAL_MS: must not exceed ${MAX_TIMER_DELAY_MS} ms.`);
+    }
+    tunnelHealthIntervalMs = ms;
   }
 
   return {
@@ -86,7 +99,11 @@ function parseTunnelCliOptions(argv = [], env = process.env) {
 }
 
 function isProcessExited(child) {
-  return !child || child.exitCode !== null || (child.signalCode !== null && child.signalCode !== undefined);
+  return !child ||
+    failedSpawnChildren.has(child) ||
+    !child.pid ||
+    child.exitCode !== null ||
+    (child.signalCode !== null && child.signalCode !== undefined);
 }
 
 function defaultKillTree(child, execSyncFn = defaultExecSync) {
@@ -255,6 +272,7 @@ function createTunnelManager(options = {}) {
     backoffBaseMs = DEFAULT_BACKOFF_BASE_MS,
     backoffMaxMs = DEFAULT_BACKOFF_MAX_MS,
     healthyResetMs = DEFAULT_HEALTHY_RESET_MS,
+    namedTunnelReadyDelayMs = DEFAULT_NAMED_TUNNEL_READY_DELAY_MS,
     spawn = defaultSpawn,
     killTree = defaultKillTree,
     probeUrl = probeJsonStatus,
@@ -288,10 +306,17 @@ function createTunnelManager(options = {}) {
 
   let restartTimer = null;
   let allocationTimer = null;
+  let namedReadyTimer = null;
   let healthTimer = null;
 
+  function clampTimerDelay(delayMs) {
+    const n = Number(delayMs);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(MAX_TIMER_DELAY_MS, Math.floor(n));
+  }
+
   function scheduleTimer(fn, delayMs) {
-    const timer = setTimeoutFn(fn, delayMs);
+    const timer = setTimeoutFn(fn, clampTimerDelay(delayMs));
     if (timer && typeof timer.unref === 'function') timer.unref();
     return timer;
   }
@@ -304,6 +329,7 @@ function createTunnelManager(options = {}) {
   function clearAllTimers() {
     restartTimer = clearTimer(restartTimer);
     allocationTimer = clearTimer(allocationTimer);
+    namedReadyTimer = clearTimer(namedReadyTimer);
     healthTimer = clearTimer(healthTimer);
   }
 
@@ -335,7 +361,7 @@ function createTunnelManager(options = {}) {
   function effectiveHealthIntervalMs() {
     if (useNamedTunnel) return 0;
     const val = Number(healthCheckIntervalMs);
-    return Number.isFinite(val) && val > 0 ? val : 0;
+    return Number.isFinite(val) && val > 0 ? Math.min(MAX_TIMER_DELAY_MS, val) : 0;
   }
 
   function scheduleNextHealthCheck(delayMs) {
@@ -352,7 +378,9 @@ function createTunnelManager(options = {}) {
     healthTimer = scheduleTimer(() => {
       healthTimer = null;
       if (shuttingDown || gen !== currentGeneration) return;
-      void runHealthCheckNow();
+      void runHealthCheckNow().catch((err) => {
+        onLog(`Tunnel health check error: ${err && err.message ? err.message : String(err)}`);
+      });
     }, waitMs);
   }
 
@@ -439,7 +467,9 @@ function createTunnelManager(options = {}) {
       const failReason = `Public link failed health check (${detail})`;
       lastError = detail;
       onLog(`${failReason}; provisioning a new tunnel...`);
-      void regenerate({ reason: 'health-check', previousUrl: targetUrl, detail: failReason });
+      void regenerate({ reason: 'health-check', previousUrl: targetUrl, detail: failReason }).catch((err) => {
+        onLog(`Tunnel recovery error: ${err && err.message ? err.message : String(err)}`);
+      });
       return { ok: false, triggeredRecovery: true, detail };
     } finally {
       if (probeAbortController === controller) {
@@ -468,6 +498,7 @@ function createTunnelManager(options = {}) {
         if (typeof proc.removeListener === 'function') {
           proc.removeListener('exit', done);
           proc.removeListener('close', done);
+          proc.removeListener('error', done);
         }
         activeStopPromise = null;
         resolve();
@@ -475,6 +506,7 @@ function createTunnelManager(options = {}) {
 
       proc.once('exit', done);
       proc.once('close', done);
+      proc.once('error', done);
       killTree(proc);
 
       if (isProcessExited(proc)) {
@@ -572,10 +604,13 @@ function createTunnelManager(options = {}) {
     }
 
     activeProcess = child;
+    let readyForAttempt = false;
 
     const markReady = (resolvedUrl) => {
-      if (shuttingDown || gen !== currentGeneration) return;
+      if (shuttingDown || gen !== currentGeneration || readyForAttempt) return;
+      readyForAttempt = true;
       allocationTimer = clearTimer(allocationTimer);
+      namedReadyTimer = clearTimer(namedReadyTimer);
       const recoveryEpisode = isRecovery || notifiedDownForEpisode;
       const prevUrl = episodePreviousUrl;
       notifiedDownForEpisode = false;
@@ -597,6 +632,18 @@ function createTunnelManager(options = {}) {
       scheduleNextHealthCheck();
     };
 
+    const matchReadyLine = (text) => {
+      if (readyForAttempt) return;
+      if (useNamedTunnel) {
+        if (NAMED_TUNNEL_CONNECTED_RE.test(text)) {
+          markReady(fixedPublicUrl);
+        }
+      } else if (!url) {
+        const m = text.match(TRYCLOUDFLARE_URL_RE);
+        if (m) markReady(m[0]);
+      }
+    };
+
     const createStreamHandler = () => {
       let lineBuf = '';
       const onData = (chunk) => {
@@ -612,16 +659,12 @@ function createTunnelManager(options = {}) {
         for (const line of lines) {
           const trimmed = line.trim();
           if (trimmed) onLog(`cloudflared ${trimmed}`);
-          if (!useNamedTunnel && !url) {
-            const m = line.match(TRYCLOUDFLARE_URL_RE);
-            if (m) markReady(m[0]);
-          }
+          matchReadyLine(line);
         }
 
-        // Also match if the URL + trailing separator arrived before a newline.
-        if (!useNamedTunnel && !url && lineBuf) {
-          const m = lineBuf.match(TRYCLOUDFLARE_URL_RE);
-          if (m) markReady(m[0]);
+        // Also match if the URL or registration token arrived before a newline.
+        if (!readyForAttempt && lineBuf) {
+          matchReadyLine(lineBuf);
         }
       };
       const onEnd = () => {
@@ -630,10 +673,7 @@ function createTunnelManager(options = {}) {
         lineBuf = '';
         if (!trimmed) return;
         onLog(`cloudflared ${trimmed}`);
-        if (!useNamedTunnel && !url) {
-          const m = trimmed.match(TRYCLOUDFLARE_URL_RE);
-          if (m) markReady(m[0]);
-        }
+        matchReadyLine(trimmed);
       };
       return { onData, onEnd };
     };
@@ -650,14 +690,37 @@ function createTunnelManager(options = {}) {
     }
 
     child.on('error', (err) => {
+      failedSpawnChildren.add(child);
       if (shuttingDown || gen !== currentGeneration) return;
-      lastError = err.message;
-      onLog(`cloudflared error: ${err.message}`);
+      currentGeneration += 1; // ignore any late 'exit' or stream events from this failed child
+      allocationTimer = clearTimer(allocationTimer);
+      namedReadyTimer = clearTimer(namedReadyTimer);
+      healthTimer = clearTimer(healthTimer);
+      abortActiveProbe();
+      if (activeProcess === child) activeProcess = null;
+
+      const wasOnline = status === 'online';
+      const prevUrl = url;
+      if (!useNamedTunnel) url = '';
+
+      if (wasOnline && healthySince && now() - healthySince >= healthyResetMs) {
+        restarts = 0;
+      }
+
+      const errMsg = err && err.message ? err.message : String(err || 'spawn error');
+      const errDesc = `error (${err && err.code ? err.code : errMsg})`;
+      lastError = errMsg;
+      onLog(`cloudflared error: ${errMsg}`);
+      if (wasOnline || isRecovery || notifiedDownForEpisode) {
+        handleTunnelOutage(prevUrl, `cloudflared ${errDesc}`, { error: err });
+      }
+      scheduleBackoffRetry(errDesc, wasOnline || isRecovery || notifiedDownForEpisode);
     });
 
     child.on('exit', (code, signal) => {
       if (shuttingDown || gen !== currentGeneration) return;
       allocationTimer = clearTimer(allocationTimer);
+      namedReadyTimer = clearTimer(namedReadyTimer);
       healthTimer = clearTimer(healthTimer);
       abortActiveProbe();
       if (activeProcess === child) activeProcess = null;
@@ -679,7 +742,13 @@ function createTunnelManager(options = {}) {
     });
 
     if (useNamedTunnel) {
-      markReady(fixedPublicUrl);
+      if (namedTunnelReadyDelayMs !== null && namedTunnelReadyDelayMs !== false && Number.isFinite(namedTunnelReadyDelayMs)) {
+        namedReadyTimer = scheduleTimer(() => {
+          namedReadyTimer = null;
+          if (shuttingDown || gen !== currentGeneration || isProcessExited(child)) return;
+          markReady(fixedPublicUrl);
+        }, namedTunnelReadyDelayMs);
+      }
     } else if (allocationTimeoutMs > 0) {
       allocationTimer = scheduleTimer(() => {
         allocationTimer = null;
@@ -688,13 +757,17 @@ function createTunnelManager(options = {}) {
         lastError = timeoutMsg;
         onLog(timeoutMsg);
         currentGeneration += 1; // ignore exit from the hung process we are about to kill
-        void stopCurrentProcess().then(() => {
-          if (shuttingDown || gen + 1 !== currentGeneration) return;
-          if (notifiedDownForEpisode || isRecovery) {
-            handleTunnelOutage(episodePreviousUrl, timeoutMsg);
-          }
-          scheduleBackoffRetry('URL allocation timed out', isRecovery || notifiedDownForEpisode);
-        });
+        void stopCurrentProcess()
+          .then(() => {
+            if (shuttingDown || gen + 1 !== currentGeneration) return;
+            if (notifiedDownForEpisode || isRecovery) {
+              handleTunnelOutage(episodePreviousUrl, timeoutMsg);
+            }
+            scheduleBackoffRetry('URL allocation timed out', isRecovery || notifiedDownForEpisode);
+          })
+          .catch((err) => {
+            onLog(`Tunnel timeout cleanup error: ${err && err.message ? err.message : String(err)}`);
+          });
       }, allocationTimeoutMs);
     }
   }
@@ -725,6 +798,7 @@ function createTunnelManager(options = {}) {
 
     if (isManual) {
       restarts = 0;
+      lastError = '';
     }
 
     if (reason === 'health-check') {
@@ -780,7 +854,11 @@ module.exports = {
   DEFAULT_BACKOFF_BASE_MS,
   DEFAULT_BACKOFF_MAX_MS,
   DEFAULT_HEALTHY_RESET_MS,
+  DEFAULT_NAMED_TUNNEL_READY_DELAY_MS,
+  MAX_TIMER_DELAY_MS,
+  MAX_HEALTH_INTERVAL_SEC,
   TRYCLOUDFLARE_URL_RE,
+  NAMED_TUNNEL_CONNECTED_RE,
   computeTunnelBackoffMs,
   parseTunnelCliOptions,
   buildTunnelSpawnSpec,

@@ -2063,7 +2063,7 @@ function selectDirectoryInteractive(startDir) {
           }
         } else if (key.ctrl && key.name === 'c') {
           cleanup();
-          cleanupAndExit();
+          void cleanupAndExit().catch(() => process.exit(0));
           return;
         } else if (key.name === 'escape') {
           cleanup();
@@ -3084,7 +3084,13 @@ function renderDashboard() {
   } else if (tunnelRecoveryNotice) {
     const reasonHint = tunnelRecoveryNotice.reason ? ` (${tunnelRecoveryNotice.reason})` : '';
     if (tunnelRecoveryNotice.isNamedTunnel) {
-      critical.push(`  ${C.voltBold}● TUNNEL RECONNECTED${C.reset} ${C.white}${wide ? `Previous tunnel dropped${reasonHint}. Fixed MCP URL is online and copied.` : 'Fixed tunnel reconnected & copied.'}${C.reset}`);
+      const copyLine = tunnelRecoveryNotice.copied
+        ? (wide ? 'Fixed MCP URL is online and auto-copied.' : 'Fixed tunnel reconnected & copied.')
+        : (wide ? 'Fixed MCP URL is online (press [C] to copy).' : 'Fixed tunnel reconnected.');
+      critical.push(`  ${C.voltBold}● TUNNEL RECONNECTED${C.reset} ${C.white}${wide ? `Previous tunnel dropped${reasonHint}. ${copyLine}` : copyLine}${C.reset}`);
+      if (!tunnelRecoveryNotice.copied) {
+        critical.push(`    ${C.redBold}Copy URL manually:${C.reset} ${C.cyanBold}${tunnelRecoveryNotice.fullUrl}${C.reset}`);
+      }
     } else {
       critical.push(`  ${C.voltBold}● NEW TUNNEL PROVISIONED${C.reset} ${C.white}${wide ? `Previous link went down${reasonHint}. Paste the new URL into your AI client.` : 'Old link went down. New URL ready!'}${C.reset}`);
       if (tunnelRecoveryNotice.copied) {
@@ -3328,25 +3334,31 @@ async function startBridge() {
 
   // Step 6: Start Cloudflare Tunnel with supervised recovery and periodic health checks.
   const triggerTunnelRegenerate = async ({ reason = 'manual' } = {}) => {
-    confirmingTunnelReset = false;
-    tunnelRecoveryNotice = null;
-    if (!tunnelManager) return;
-    if (!activeCloudflaredBin || !fs.existsSync(activeCloudflaredBin)) {
-      try {
-        activeCloudflaredBin = await ensureCloudflaredBinary({
-          scriptDir,
-          onStatus: (message) => setFlash(`  ${C.voltBold}● [TUNNEL]${C.reset} ${C.white}${message}${C.reset}`, 6000)
-        });
-      } catch (err) {
-        setFlash(`  ${C.redBold}● [TUNNEL]${C.reset} ${C.white}Could not locate cloudflared: ${err.message}${C.reset}`, 8000);
-        return;
+    try {
+      confirmingTunnelReset = false;
+      tunnelRecoveryNotice = null;
+      if (!tunnelManager) return;
+      if (!activeCloudflaredBin || !fs.existsSync(activeCloudflaredBin)) {
+        try {
+          activeCloudflaredBin = await ensureCloudflaredBinary({
+            scriptDir,
+            onStatus: (message) => setFlash(`  ${C.voltBold}● [TUNNEL]${C.reset} ${C.white}${message}${C.reset}`, 6000)
+          });
+        } catch (err) {
+          setFlash(`  ${C.redBold}● [TUNNEL]${C.reset} ${C.white}Could not locate cloudflared: ${err.message}${C.reset}`, 8000);
+          return;
+        }
       }
+      setFlash(
+        `  ${C.cyanBold}● [TUNNEL]${C.reset} ${C.white}${useNamedTunnel ? 'Reconnecting fixed tunnel...' : 'Provisioning a new ephemeral link...'}${C.reset}`,
+        8000
+      );
+      await tunnelManager.regenerate({ reason });
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      pushLog(`Tunnel regeneration failed: ${msg}`);
+      setFlash(`  ${C.redBold}● [TUNNEL ERROR]${C.reset} ${C.white}${msg}${C.reset}`, 8000);
     }
-    setFlash(
-      `  ${C.cyanBold}● [TUNNEL]${C.reset} ${C.white}${useNamedTunnel ? 'Reconnecting fixed tunnel...' : 'Provisioning a new ephemeral link...'}${C.reset}`,
-      8000
-    );
-    await tunnelManager.regenerate({ reason });
   };
 
   tunnelManager = createTunnelManager({
@@ -3369,9 +3381,16 @@ async function startBridge() {
       tunnelStatus = state.status;
       tunnelAlive = state.alive;
       mcpTunnelUrl = state.url;
+      if (state.status !== 'online') {
+        confirmingTunnelReset = false;
+        if ((state.status === 'down' || state.status === 'reconnecting') && !tunnelDownReason && state.lastError) {
+          tunnelDownReason = state.lastError;
+        }
+      }
       if (!isNavigatingFolders && !isEstablishingTunnel) renderDashboard();
     },
     onTunnelDown: ({ previousUrl, reason }) => {
+      confirmingTunnelReset = false;
       tunnelDownReason = reason || 'Tunnel disconnected';
       tunnelRecoveryNotice = null;
       pushLog(`TUNNEL DOWN: ${tunnelDownReason}${previousUrl ? ` (${previousUrl})` : ''}`);
@@ -3530,7 +3549,7 @@ async function startBridge() {
       // A second Ctrl+C while asking exits immediately (emergency stop).
       if (confirmingExit) {
         if (keyName === 'y' || (key.ctrl && key.name === 'c')) {
-          cleanupAndExit();
+          void cleanupAndExit().catch(() => process.exit(0));
         } else if (keyName === 'n' || key.name === 'escape' || keyName === 'q') {
           confirmingExit = false;
           setFlash(`  ${C.voltBold}● [CANCELLED]${C.reset} ${C.white}Bridge keeps running.${C.reset}`, 2500);
@@ -3542,7 +3561,9 @@ async function startBridge() {
       if (confirmingTunnelReset) {
         if (keyName === 'y') {
           confirmingTunnelReset = false;
-          void triggerTunnelRegenerate({ reason: 'manual' });
+          triggerTunnelRegenerate({ reason: 'manual' }).catch((err) => {
+            setFlash(`  ${C.redBold}● [TUNNEL ERROR]${C.reset} ${C.white}${err.message}${C.reset}`, 8000);
+          });
         } else if (keyName === 'n' || key.name === 'escape' || keyName === 'r') {
           confirmingTunnelReset = false;
           setFlash(`  ${C.slate}● [CANCELLED]${C.reset} ${C.white}Keeping current tunnel link.${C.reset}`, 2500);
@@ -4122,7 +4143,9 @@ async function startBridge() {
       }
 
       if ((tunnelStatus === 'down' || tunnelStatus === 'reconnecting') && keyName === 'y' && !key.ctrl && !key.meta) {
-        void triggerTunnelRegenerate({ reason: 'manual' });
+        triggerTunnelRegenerate({ reason: 'manual' }).catch((err) => {
+          setFlash(`  ${C.redBold}● [TUNNEL ERROR]${C.reset} ${C.white}${err.message}${C.reset}`, 8000);
+        });
         return;
       }
 
@@ -4143,7 +4166,9 @@ async function startBridge() {
           confirmingTunnelReset = true;
           renderDashboard();
         } else {
-          void triggerTunnelRegenerate({ reason: 'manual' });
+          triggerTunnelRegenerate({ reason: 'manual' }).catch((err) => {
+            setFlash(`  ${C.redBold}● [TUNNEL ERROR]${C.reset} ${C.white}${err.message}${C.reset}`, 8000);
+          });
         }
       } else if (keyName === 't') {
         if (copyToClipboard(bridgeAuthToken)) {
@@ -4192,7 +4217,7 @@ function killTree(child) {
   }
 }
 
-function cleanupAndExit() {
+async function cleanupAndExit() {
   if (isShuttingDown) return;
   isShuttingDown = true;
   if (serverRestartTimer) {
@@ -4207,14 +4232,24 @@ function cleanupAndExit() {
     killTree(serverProcess);
   }
   if (tunnelManager) {
-    void tunnelManager.shutdown();
+    // shutdown() synchronously invokes killTree() on any active cloudflared child;
+    // wait briefly for clean exit without risking a hung terminal exit.
+    await Promise.race([
+      tunnelManager.shutdown().catch(() => {}),
+      new Promise(resolve => setTimeout(resolve, 350))
+    ]);
   }
   console.log(C.voltBold + '● [STOPPED] Bridge stopped cleanly. Goodbye!\n' + C.reset);
   process.exit(0);
 }
 
-process.on('SIGINT', cleanupAndExit);
-process.on('SIGTERM', cleanupAndExit);
+const handleExitSignal = () => {
+  if (isShuttingDown) process.exit(0);
+  void cleanupAndExit().catch(() => process.exit(0));
+};
+
+process.on('SIGINT', handleExitSignal);
+process.on('SIGTERM', handleExitSignal);
 
 process.on('uncaughtException', (err) => {
   process.stdout.write('\x1b[?1000l\x1b[?1006l\x1b[?7h\x1b[?1049l\x1b[?25h');

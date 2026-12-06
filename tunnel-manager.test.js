@@ -10,6 +10,8 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const {
   DEFAULT_HEALTH_CHECK_INTERVAL_MS,
+  MAX_TIMER_DELAY_MS,
+  MAX_HEALTH_INTERVAL_SEC,
   computeTunnelBackoffMs,
   parseTunnelCliOptions,
   buildTunnelSpawnSpec,
@@ -83,6 +85,46 @@ test('parseTunnelCliOptions parses interval flags, env var, and keeps positional
   assert.throws(() => parseTunnelCliOptions(['--tunnel-health-interval'], {}), /Missing value for --tunnel-health-interval/);
   assert.throws(() => parseTunnelCliOptions(['--tunnel-health-interval=abc'], {}), /Invalid value for --tunnel-health-interval/);
   assert.throws(() => parseTunnelCliOptions([], { BRIDGE_TUNNEL_HEALTH_INTERVAL_MS: '-1' }), /Invalid value for BRIDGE_TUNNEL_HEALTH_INTERVAL_MS/);
+  assert.equal(parseTunnelCliOptions(['--tunnel-health-interval', String(MAX_HEALTH_INTERVAL_SEC)], {}).tunnelHealthIntervalMs, MAX_HEALTH_INTERVAL_SEC * 1000);
+  assert.equal(parseTunnelCliOptions([], { BRIDGE_TUNNEL_HEALTH_INTERVAL_MS: String(MAX_TIMER_DELAY_MS) }).tunnelHealthIntervalMs, MAX_TIMER_DELAY_MS);
+  assert.throws(() => parseTunnelCliOptions(['--tunnel-health-interval', String(MAX_HEALTH_INTERVAL_SEC + 1)], {}), /must not exceed/);
+  assert.throws(() => parseTunnelCliOptions([], { BRIDGE_TUNNEL_HEALTH_INTERVAL_MS: String(MAX_TIMER_DELAY_MS + 1) }), /must not exceed/);
+});
+
+test('createTunnelManager clamps oversized timer delays to avoid 32-bit setTimeout overflow', async () => {
+  const scheduledDelays = [];
+  const spawned = [];
+  const mgr = createTunnelManager({
+    getCloudflaredBin: () => 'cloudflared',
+    useNamedTunnel: false,
+    healthCheckIntervalMs: MAX_TIMER_DELAY_MS + 500000,
+    healthGraceMs: 0,
+    allocationTimeoutMs: MAX_TIMER_DELAY_MS + 999999,
+    setTimeoutFn: (fn, ms) => {
+      scheduledDelays.push(ms);
+      return setTimeout(fn, Math.min(ms, 50));
+    },
+    clearTimeoutFn: clearTimeout,
+    spawn: () => {
+      const p = createFakeProcess(9000 + spawned.length);
+      spawned.push(p);
+      return p;
+    },
+    killTree: (p) => p.kill('SIGTERM'),
+    probeUrl: async () => ({ ok: true, statusCode: 200, authRejected: false })
+  });
+
+  mgr.start();
+  spawned[0].stderr.write('https://clamp-test.trycloudflare.com\n');
+  await delay(10);
+
+  assert.ok(scheduledDelays.length >= 2);
+  for (const ms of scheduledDelays) {
+    assert.ok(ms >= 0 && ms <= MAX_TIMER_DELAY_MS, `Expected clamped delay <= ${MAX_TIMER_DELAY_MS}, got ${ms}`);
+  }
+  assert.ok(scheduledDelays.includes(MAX_TIMER_DELAY_MS));
+
+  await mgr.shutdown();
 });
 
 test('buildTunnelSpawnSpec strips ambient TUNNEL_TOKEN and sets mode-specific args', () => {
@@ -437,6 +479,7 @@ test('named tunnel mode preserves fixedPublicUrl across manual regenerate and cr
     useNamedTunnel: true,
     tunnelToken: 'tok-123',
     fixedPublicUrl: 'https://mcp.example.com',
+    namedTunnelReadyDelayMs: 25,
     healthCheckIntervalMs: 50,
     backoffBaseMs: 20,
     spawn: () => {
@@ -449,21 +492,233 @@ test('named tunnel mode preserves fixedPublicUrl across manual regenerate and cr
   });
 
   mgr.start();
+  assert.equal(mgr.getState().status, 'starting');
+  assert.equal(readyEvents.length, 0);
+  await delay(40);
   assert.equal(mgr.getState().status, 'online');
   assert.equal(mgr.getState().url, 'https://mcp.example.com');
+  assert.equal(readyEvents.length, 1);
   // Health checks are skipped in named tunnel mode
   assert.equal((await mgr.runHealthCheckNow()).reason, 'disabled');
 
   await mgr.regenerate({ reason: 'manual' });
   assert.equal(spawned.length, 2);
+  // Logs matching Registered tunnel connection mark ready immediately without waiting
+  spawned[1].stderr.write('2026-12-07 INF Registered tunnel connection connIndex=0\n');
+  await delay(10);
+  assert.equal(mgr.getState().status, 'online');
   assert.equal(mgr.getState().url, 'https://mcp.example.com');
+  assert.equal(readyEvents.length, 2);
   assert.equal(readyEvents[1].isManual, true);
 
   spawned[1].crash(1);
+  await delay(65);
+  assert.equal(spawned.length, 3);
+  assert.equal(mgr.getState().status, 'online');
+  assert.equal(mgr.getState().url, 'https://mcp.example.com');
+  assert.equal(readyEvents.length, 3);
+  assert.equal(readyEvents[2].isRecovery, true);
+
+  await mgr.shutdown();
+});
+
+test('named tunnel crash loop does not oscillate online or fire onTunnelReady before stabilizing', async () => {
+  const spawned = [];
+  const readyEvents = [];
+  const downEvents = [];
+  const seenStatuses = [];
+
+  const mgr = createTunnelManager({
+    getCloudflaredBin: () => 'cloudflared',
+    useNamedTunnel: true,
+    tunnelToken: 'tok-loop',
+    fixedPublicUrl: 'https://mcp.example.com',
+    namedTunnelReadyDelayMs: 60,
+    backoffBaseMs: 15,
+    backoffMaxMs: 30,
+    spawn: () => {
+      const p = createFakeProcess(7500 + spawned.length);
+      spawned.push(p);
+      return p;
+    },
+    killTree: (p) => p.kill('SIGTERM'),
+    onStateChange: (s) => seenStatuses.push(s.status),
+    onTunnelReady: (ev) => readyEvents.push(ev),
+    onTunnelDown: (ev) => downEvents.push(ev)
+  });
+
+  mgr.start();
+  await delay(75);
+  assert.equal(readyEvents.length, 1);
+  assert.equal(mgr.getState().status, 'online');
+
+  // Tunnel drops and enters rapid crash loop (attempts 2 and 3 die before 60ms readiness window)
+  spawned[0].crash(1);
+  await delay(25);
+  assert.equal(spawned.length, 2);
+  spawned[1].crash(1);
   await delay(45);
   assert.equal(spawned.length, 3);
-  assert.equal(mgr.getState().url, 'https://mcp.example.com');
-  assert.equal(readyEvents[2].isRecovery, true);
+  spawned[2].crash(1);
+  await delay(10);
+
+  // Neither attempt 2 nor 3 should have flipped to 'online' or fired onTunnelReady
+  assert.equal(readyEvents.length, 1);
+  assert.equal(downEvents.length, 1);
+  assert.equal(mgr.getState().status, 'reconnecting');
+
+  // Attempt 4 survives past the readiness window and recovers cleanly once
+  await delay(100);
+  assert.equal(spawned.length, 4);
+  assert.equal(mgr.getState().status, 'online');
+  assert.equal(readyEvents.length, 2);
+  assert.equal(readyEvents[1].isRecovery, true);
+
+  await mgr.shutdown();
+});
+
+test('async child error without exit transitions to reconnecting and retries in quick and named modes', async () => {
+  // Quick tunnel: ENOENT emits only 'error' (pid undefined, no 'exit') and must NOT wait for allocationTimeoutMs
+  const quickSpawned = [];
+  const quickReady = [];
+  const quickMgr = createTunnelManager({
+    getCloudflaredBin: () => '/missing/cloudflared',
+    useNamedTunnel: false,
+    allocationTimeoutMs: 5000,
+    backoffBaseMs: 20,
+    backoffMaxMs: 50,
+    healthCheckIntervalMs: 0,
+    spawn: () => {
+      const idx = quickSpawned.length;
+      const p = createFakeProcess(idx === 0 ? undefined : 8100 + idx);
+      quickSpawned.push(p);
+      if (idx === 0) {
+        queueMicrotask(() => {
+          p.emit('error', Object.assign(new Error('spawn /missing/cloudflared ENOENT'), { code: 'ENOENT' }));
+        });
+      }
+      return p;
+    },
+    killTree: (p) => p.kill('SIGTERM'),
+    onTunnelReady: (ev) => quickReady.push(ev)
+  });
+
+  quickMgr.start();
+  await delay(5);
+  assert.equal(quickMgr.getState().status, 'reconnecting');
+  assert.equal(quickMgr.getState().alive, false);
+  assert.match(quickMgr.getState().lastError, /ENOENT/);
+
+  await delay(40);
+  assert.equal(quickSpawned.length, 2);
+  quickSpawned[1].stderr.write('https://after-enoent.trycloudflare.com\n');
+  await delay(10);
+  assert.equal(quickMgr.getState().status, 'online');
+  assert.equal(quickMgr.getState().url, 'https://after-enoent.trycloudflare.com');
+  assert.equal(quickReady.length, 1);
+  await quickMgr.shutdown();
+
+  // Named tunnel: ENOENT emits only 'error' (no 'exit') and must NOT stick online or fire onTunnelReady
+  const namedSpawned = [];
+  const namedReady = [];
+  const namedMgr = createTunnelManager({
+    getCloudflaredBin: () => '/missing/cloudflared',
+    useNamedTunnel: true,
+    tunnelToken: 'tok-enoent',
+    fixedPublicUrl: 'https://mcp.example.com',
+    namedTunnelReadyDelayMs: 20,
+    backoffBaseMs: 20,
+    backoffMaxMs: 50,
+    spawn: () => {
+      const idx = namedSpawned.length;
+      const p = createFakeProcess(idx === 0 ? undefined : 8200 + idx);
+      namedSpawned.push(p);
+      if (idx === 0) {
+        queueMicrotask(() => {
+          p.emit('error', Object.assign(new Error('spawn /missing/cloudflared ENOENT'), { code: 'ENOENT' }));
+        });
+      }
+      return p;
+    },
+    killTree: (p) => p.kill('SIGTERM'),
+    onTunnelReady: (ev) => namedReady.push(ev)
+  });
+
+  namedMgr.start();
+  await delay(10);
+  assert.equal(namedMgr.getState().status, 'reconnecting');
+  assert.equal(namedMgr.getState().alive, false);
+  assert.equal(namedReady.length, 0);
+
+  await delay(60);
+  assert.equal(namedSpawned.length, 2);
+  assert.equal(namedMgr.getState().status, 'online');
+  assert.equal(namedReady.length, 1);
+  await namedMgr.shutdown();
+});
+
+test('restarts counter resets to 0 after healthyResetMs of sustained uptime', async () => {
+  const spawned = [];
+  let fakeNow = 1000;
+
+  const mgr = createTunnelManager({
+    getCloudflaredBin: () => 'cloudflared',
+    useNamedTunnel: false,
+    getPort: () => 3010,
+    isServerOnline: () => true,
+    healthCheckIntervalMs: 5000,
+    healthGraceMs: 0,
+    backoffBaseMs: 15,
+    backoffMaxMs: 50,
+    healthyResetMs: 60000,
+    allocationTimeoutMs: 5000,
+    now: () => fakeNow,
+    spawn: () => {
+      const p = createFakeProcess(8500 + spawned.length);
+      spawned.push(p);
+      return p;
+    },
+    killTree: (p) => p.kill('SIGTERM'),
+    probeUrl: async () => ({ ok: true, statusCode: 200, authRejected: false })
+  });
+
+  mgr.start();
+  spawned[0].stderr.write('https://uptime-1.trycloudflare.com\n');
+  await delay(10);
+
+  // Two quick crashes accumulate restarts = 2
+  spawned[0].crash(1);
+  await delay(25);
+  assert.equal(mgr.getState().restarts, 1);
+  spawned[1].crash(1);
+  await delay(40);
+  assert.equal(mgr.getState().restarts, 2);
+
+  fakeNow = 10000;
+  spawned[2].stderr.write('https://uptime-2.trycloudflare.com\n');
+  await delay(10);
+
+  // Before healthyResetMs (60000ms), restarts stays 2
+  fakeNow = 40000;
+  assert.equal((await mgr.runHealthCheckNow()).ok, true);
+  assert.equal(mgr.getState().restarts, 2);
+
+  // After healthyResetMs (10000 + 60000 = 70000ms), passing health check resets restarts to 0
+  fakeNow = 75000;
+  assert.equal((await mgr.runHealthCheckNow()).ok, true);
+  assert.equal(mgr.getState().restarts, 0);
+
+  // Also verify exit after sustained uptime resets restarts before incrementing to 1
+  spawned[2].crash(1);
+  await delay(25);
+  assert.equal(mgr.getState().restarts, 1);
+  fakeNow = 100000;
+  spawned[3].stderr.write('https://uptime-3.trycloudflare.com\n');
+  await delay(10);
+  fakeNow = 165000;
+  spawned[3].crash(1);
+  await delay(25);
+  assert.equal(mgr.getState().restarts, 1);
 
   await mgr.shutdown();
 });
