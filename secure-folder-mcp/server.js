@@ -3177,7 +3177,7 @@ function startHttpServer(port) {
   server.timeout = 120000;
   server.maxHeadersCount = 2000;
 
-  const listenHost = process.env.BRIDGE_HOST || '127.0.0.1';
+  const listenHost = (process.env.BRIDGE_HOST || '').trim() || '127.0.0.1';
   server.listen(port, listenHost, () => {
     logInfo(`Bridge MCP listening on ${listenHost}:${port}`);
   });

@@ -29,6 +29,8 @@ const {
   FALLBACK_PORT_COUNT,
   parseCliArgs,
   formatCliHelp,
+  resolveBridgeHosts,
+  formatHostPort,
   choosePort: resolveBridgePort
 } = require('./cli-port');
 
@@ -235,7 +237,8 @@ async function runSetup() {
   writeBridgeConfig({ tunnelToken, publicUrl });
 
   process.stdout.write(`\n  ${C.voltBold}✓ [SAVED]${C.reset} ${C.white}Bridge will use ${C.cyanBold}${publicUrl}/mcp${C.reset}${C.white}.${C.reset}\n`);
-  process.stdout.write(`  ${C.slate}Start it with: ${C.white}bridge .${C.reset}\n\n`);
+  const startCmd = cliOptions.explicitPort ? `bridge . --port ${cliOptions.port}` : 'bridge .';
+  process.stdout.write(`  ${C.slate}Start it with: ${C.white}${startCmd}${C.reset}\n\n`);
 }
 
 function getCloudflaredDownloadUrl() {
@@ -560,6 +563,7 @@ const bridgeAuthToken = subcommand === 'setup' || subcommand === 'rotate-token' 
 const maskToken = (t) => (t ? `${t.slice(0, 6)}…${t.slice(-4)}` : '');
 // Port: defaults to 3000 (or --port / -p / BRIDGE_PORT). Quick tunnels can fall back to 3001-3020 when using the default port.
 let bridgePort = cliOptions.port;
+const bridgeHosts = resolveBridgeHosts(process.env);
 let updateAvailable = null;
 
 function checkForUpdates() {
@@ -1542,34 +1546,47 @@ function hasLiveBridgeParent(owner) {
 
 // Free a port only if it is held by a stale Bridge server. Never stop the user's own apps
 // (port 3000 is the default for React/Next/Express dev servers) or another running Bridge.
-// Returns { free, otherBridge } where otherBridge is the PID of a running Bridge holding the port.
+// Returns { free, otherBridge, owners } where otherBridge is the PID of a running Bridge holding the port.
 function freePort(port) {
   const owners = getPortOwners(port);
   let blocked = false;
   let otherBridge = null;
+  const blockingOwners = [];
   for (const o of owners) {
     if (isBridgeServerCmd(o.cmd) && !hasLiveBridgeParent(o)) {
       try { process.kill(o.pid); } catch (e) {}
     } else {
       blocked = true;
+      blockingOwners.push(o);
       if (isBridgeServerCmd(o.cmd)) otherBridge = o.ppid;
     }
   }
-  return { free: !blocked, otherBridge };
+  return { free: !blocked, otherBridge, owners: blockingOwners };
 }
 
 // Fast check (a few ms): try to bind the port ourselves on every address a listener could hold.
 // The PowerShell owner lookup takes ~1s per call, so it only runs when a port is really taken.
 function canBind(port, host) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return Promise.resolve(false);
+  }
   return new Promise((resolve) => {
     const srv = require('net').createServer();
     srv.once('error', (err) => resolve(err.code === 'EADDRNOTAVAIL' || err.code === 'EAFNOSUPPORT'));
     srv.once('listening', () => srv.close(() => resolve(true)));
-    srv.listen(port, host);
+    try {
+      srv.listen(port, host);
+    } catch (err) {
+      resolve(false);
+    }
   });
 }
 async function isPortFree(port) {
-  for (const host of ['127.0.0.1', '0.0.0.0', '::']) {
+  const hosts = ['127.0.0.1', '::1', '0.0.0.0', '::'];
+  if (bridgeHosts.configured && !hosts.includes(bridgeHosts.listenHost)) {
+    hosts.push(bridgeHosts.listenHost);
+  }
+  for (const host of hosts) {
     if (!(await canBind(port, host))) return false;
   }
   return true;
@@ -1587,7 +1604,7 @@ function switchProjectDirectory(newPath) {
 
   // Notify running server
   const req = http.request({
-    hostname: '127.0.0.1',
+    hostname: bridgeHosts.connectHost,
     port: bridgePort,
     path: '/api/set-directory',
     method: 'POST',
@@ -2959,7 +2976,7 @@ function buildHelpLines(barWidth) {
     }
   };
 
-  lines.push(` ${C.voltBold}BRIDGE v${CURRENT_VERSION}${C.reset}  ${C.slate}· Server: ${serverStatus.toUpperCase()} (127.0.0.1:${bridgePort})${C.reset}`);
+  lines.push(` ${C.voltBold}BRIDGE v${CURRENT_VERSION}${C.reset}  ${C.slate}· Server: ${serverStatus.toUpperCase()} (${formatHostPort(bridgeHosts.listenHost, bridgePort)})${C.reset}`);
   lines.push(` ${C.slate}Project: ${middleEllipsis(activeProjectDir || '(none)', Math.max(12, barWidth - 12))}${C.reset}`);
 
   section('MAIN DASHBOARD SHORTCUTS');
@@ -3136,7 +3153,7 @@ function renderDashboard() {
   } else {
     info.push({ p: 1, line: `${label('MCP URL')}${C.slate}Establishing secure tunnel...${C.reset}` });
   }
-  const serverText = serverStatus === 'online' ? `${C.voltBold}RUNNING${C.reset} ${C.slate}on 127.0.0.1:${bridgePort}${C.reset}`
+  const serverText = serverStatus === 'online' ? `${C.voltBold}RUNNING${C.reset} ${C.slate}on ${formatHostPort(bridgeHosts.listenHost, bridgePort)}${C.reset}`
     : serverStatus === 'failed' ? `${C.redBold}DOWN${C.reset} ${C.slate}(press [L] for logs)${C.reset}`
     : `${C.slate}${serverStatus.toUpperCase()}...${C.reset}`;
   info.push({ p: 2, line: `${label('SERVER')}${serverText}` });
@@ -3307,15 +3324,24 @@ async function startBridge() {
     out.push(`${C.voltBold}${'━'.repeat(getFrameWidth())}${C.reset}`);
     paintFrame(out);
   }
+  let portOwnersCache = null;
   const portResult = await resolveBridgePort({
     basePort: cliOptions.port,
     explicitPort: cliOptions.explicitPort,
     useNamedTunnel,
     isPortFree,
-    freePort
+    freePort: (p) => {
+      const res = freePort(p);
+      portOwnersCache = { port: p, owners: res.owners };
+      return res;
+    }
   });
   if (!portResult.port) {
     process.stdout.write('\x1b[?1000l\x1b[?1006l\x1b[?7h\x1b[?1049l\x1b[?25h');
+    if (process.stdin.isTTY) {
+      try { process.stdin.setRawMode(false); } catch (e) {}
+    }
+    process.stdin.pause();
     const targetPort = portResult.checkedPort;
     if (portResult.otherBridge && (useNamedTunnel || cliOptions.explicitPort)) {
       console.error('\n' + C.redBold + '● [ALREADY RUNNING] ' + C.reset + `Another Bridge (PID ${portResult.otherBridge}) is using port ${targetPort}.`);
@@ -3324,14 +3350,22 @@ async function startBridge() {
         : 'Close the other Bridge window (or press [Q] in it), or start Bridge with a different --port.') + C.reset + '\n');
       process.exit(1);
     }
-    const owners = getPortOwners(targetPort).map(o => `PID ${o.pid}: ${o.cmd || '(unknown)'}`).join('\n    ');
-    console.error('\n' + C.redBold + '● [PORT BUSY] ' + C.reset + `Port ${targetPort} is used by another program, and Bridge will not stop it:`);
-    if (owners) console.error('    ' + owners);
+    const ownerList = portOwnersCache && portOwnersCache.port === targetPort
+      ? portOwnersCache.owners
+      : getPortOwners(targetPort);
+    const owners = ownerList.map(o => `PID ${o.pid}: ${o.cmd || '(unknown)'}`).join('\n    ');
+    if (owners) {
+      console.error('\n' + C.redBold + '● [PORT BUSY] ' + C.reset + `Port ${targetPort} is used by another program, and Bridge will not stop it:`);
+      console.error('    ' + owners);
+    } else {
+      console.error('\n' + C.redBold + '● [PORT BUSY] ' + C.reset + `Port ${targetPort} is unavailable (used by another process or reserved by the OS).`);
+    }
+    const maxFallbackPort = Math.min(65535, targetPort + FALLBACK_PORT_COUNT);
     const busyHint = useNamedTunnel
       ? `Your named tunnel points to localhost:${targetPort}. Stop that program, then start Bridge again.`
       : cliOptions.explicitPort
         ? 'Stop that program, or start Bridge with a different --port.'
-        : `No free port found between ${targetPort} and ${targetPort + FALLBACK_PORT_COUNT}.`;
+        : `No free port found between ${targetPort} and ${maxFallbackPort}.`;
     console.error(C.slate + busyHint + C.reset + '\n');
     process.exit(1);
   }
@@ -3364,7 +3398,7 @@ async function startBridge() {
     copyToClipboard(`${mcpTunnelUrl}/mcp?token=${bridgeAuthToken}`);
     setFlash(`  ${C.voltBold}● [COPIED]${C.reset} ${C.white}Authenticated fixed MCP URL loaded into your clipboard! (Ctrl + V to paste)${C.reset}`);
   } else {
-    tunnelProcess = spawn(activeCloudflaredBin, ['tunnel', '--no-autoupdate', '--url', `http://localhost:${bridgePort}`], {
+    tunnelProcess = spawn(activeCloudflaredBin, ['tunnel', '--no-autoupdate', '--url', `http://${formatHostPort(bridgeHosts.connectHost, bridgePort)}`], {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       env: tunnelEnv

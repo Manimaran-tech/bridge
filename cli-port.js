@@ -2,6 +2,7 @@
 
 const DEFAULT_PORT = 3000;
 const FALLBACK_PORT_COUNT = 20;
+const MAX_PORT = 65535;
 
 /**
  * Validate and parse a TCP port string/number in the range 1..65535.
@@ -63,6 +64,9 @@ function parseCliArgs(argv = [], env = process.env) {
       if (!cliPortRaw) {
         throw new Error(`Missing value for ${cliPortSource}. Expected an integer between 1 and 65535.`);
       }
+    } else if (/^-p\d+$/.test(arg)) {
+      cliPortSource = '-p';
+      cliPortRaw = arg.slice(2);
     } else if (arg === '--mode') {
       if (i + 1 < argv.length) {
         mode = String(argv[++i]);
@@ -78,12 +82,14 @@ function parseCliArgs(argv = [], env = process.env) {
 
   let port = DEFAULT_PORT;
   let explicitPort = false;
-  if (cliPortRaw !== null) {
-    port = parsePortValue(cliPortRaw, cliPortSource);
-    explicitPort = true;
-  } else if (env && env.BRIDGE_PORT !== undefined && String(env.BRIDGE_PORT).trim() !== '') {
-    port = parsePortValue(env.BRIDGE_PORT, 'BRIDGE_PORT');
-    explicitPort = true;
+  if (!showHelp) {
+    if (cliPortRaw !== null) {
+      port = parsePortValue(cliPortRaw, cliPortSource);
+      explicitPort = true;
+    } else if (env && env.BRIDGE_PORT !== undefined && String(env.BRIDGE_PORT).trim() !== '') {
+      port = parsePortValue(env.BRIDGE_PORT, 'BRIDGE_PORT');
+      explicitPort = true;
+    }
   }
 
   const subcommand = positionalArgs[0] ? positionalArgs[0].toLowerCase() : '';
@@ -132,6 +138,33 @@ function formatCliHelp(version = '') {
 }
 
 /**
+ * Resolve listen and local-client connect hosts from BRIDGE_HOST without altering defaults.
+ */
+function resolveBridgeHosts(env = process.env) {
+  const configured = env && typeof env.BRIDGE_HOST === 'string' ? env.BRIDGE_HOST.trim() : '';
+  const listenHost = configured || '127.0.0.1';
+  const connectHost = listenHost === '0.0.0.0'
+    ? '127.0.0.1'
+    : listenHost === '::'
+      ? '::1'
+      : listenHost;
+  return {
+    configured,
+    listenHost,
+    connectHost
+  };
+}
+
+/**
+ * Format host:port, wrapping IPv6 addresses in brackets.
+ */
+function formatHostPort(host, port) {
+  const value = String(host || '127.0.0.1').trim() || '127.0.0.1';
+  const formattedHost = value.includes(':') && !value.startsWith('[') ? `[${value}]` : value;
+  return `${formattedHost}:${port}`;
+}
+
+/**
  * Choose a listening port for Bridge.
  * Explicit ports (via --port / -p / BRIDGE_PORT) and named tunnels are strict and fail if busy;
  * default quick-tunnel runs fall back across basePort+1..basePort+20 when basePort is busy.
@@ -166,7 +199,8 @@ async function choosePort({
     };
   }
 
-  for (let p = basePort + 1; p <= basePort + FALLBACK_PORT_COUNT; p++) {
+  const maxFallbackPort = Math.min(MAX_PORT, basePort + FALLBACK_PORT_COUNT);
+  for (let p = basePort + 1; p <= maxFallbackPort; p++) {
     if (await isPortFree(p)) {
       return { port: p, reason: 'ok', otherBridge: null, checkedPort: basePort };
     }
@@ -186,5 +220,7 @@ module.exports = {
   parsePortValue,
   parseCliArgs,
   formatCliHelp,
+  resolveBridgeHosts,
+  formatHostPort,
   choosePort
 };
