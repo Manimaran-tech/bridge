@@ -13,7 +13,8 @@ const {
   getCloudflaredReleaseSpec,
   installCloudflaredBinary,
   extractTgz,
-  downloadBinaryWithRedirects
+  downloadBinaryWithRedirects,
+  isValidExecutable
 } = require('./cloudflared');
 
 const downloadBase = 'https://github.com/cloudflare/cloudflared/releases/latest/download';
@@ -135,7 +136,9 @@ test('raw binary install stages the download, sets executable mode, and cleans s
 
   assert.equal(requestedUrl, releaseSpec.downloadUrl);
   assert.equal(fs.readFileSync(installedPath, 'utf8'), 'raw binary fixture');
-  assert.equal(fs.statSync(installedPath).mode & 0o777, 0o755);
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(installedPath).mode & 0o777, 0o755);
+  }
   assert.deepEqual(fs.readdirSync(cacheDir), ['cloudflared']);
 });
 
@@ -160,7 +163,9 @@ test('tgz install extracts the executable before publishing it to the cache', as
   assert.equal(extractionArgs.executableName, 'cloudflared');
   assert.equal(path.basename(extractionArgs.archivePath), releaseSpec.assetName);
   assert.equal(fs.readFileSync(installedPath, 'utf8'), 'extracted executable fixture');
-  assert.equal(fs.statSync(installedPath).mode & 0o777, 0o755);
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(installedPath).mode & 0o777, 0o755);
+  }
   assert.deepEqual(fs.readdirSync(cacheDir), ['cloudflared']);
 });
 
@@ -566,6 +571,24 @@ test('ensureCloudflaredBinary validates PATH binaries before accepting them', as
   });
   assert.equal(resolved, installedPath);
   assert.equal(installCalls, 1);
+});
+
+test('isValidExecutable rejects non-exe files such as .js on win32', t => {
+  const root = createTempDir(t, 'bridge-cloudflared-win32-ext-');
+  const scriptFile = path.join(root, 'cloudflared.js');
+  const exeFile = path.join(root, 'cloudflared.exe');
+  const upperExeFile = path.join(root, 'cloudflared.EXE');
+  const emptyExeFile = path.join(root, 'empty.exe');
+
+  fs.writeFileSync(scriptFile, 'console.log("not a binary");');
+  fs.writeFileSync(exeFile, 'binary');
+  fs.writeFileSync(upperExeFile, 'binary');
+  fs.writeFileSync(emptyExeFile, '');
+
+  assert.equal(isValidExecutable(scriptFile, 'win32'), false);
+  assert.equal(isValidExecutable(exeFile, 'win32'), true);
+  assert.equal(isValidExecutable(upperExeFile, 'win32'), true);
+  assert.equal(isValidExecutable(emptyExeFile, 'win32'), false);
 });
 
 test('ensureCloudflaredBinary calls onStatus before and after install', async t => {

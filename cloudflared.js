@@ -216,6 +216,9 @@ function extractTgz(archivePath, destinationDir, executableName) {
 
 function isValidExecutable(filePath, platform = process.platform) {
   if (!filePath) return false;
+  if (platform === 'win32' && path.extname(filePath).toLowerCase() !== '.exe') {
+    return false;
+  }
   try {
     const stat = fs.statSync(filePath);
     if (!stat.isFile() || stat.size === 0) return false;
@@ -294,12 +297,13 @@ async function ensureCloudflaredBinary({
   // 2. System PATH check. Use execFileSync so platform lookup runs without a shell.
   try {
     const command = platform === 'win32' ? 'where.exe' : 'which';
-    const found = execFileSync(command, ['cloudflared'], { stdio: 'pipe' })
+    const candidates = execFileSync(command, [executableName], { stdio: 'pipe' })
       .toString()
-      .trim()
-      .split(/\r?\n/)[0]
-      .trim();
-    if (found && isValidExecutable(found, platform)) return found;
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean);
+    const found = candidates.find(candidate => isValidExecutable(candidate, platform));
+    if (found) return found;
   } catch (error) {
     // Missing PATH entry is expected on first run.
   }
