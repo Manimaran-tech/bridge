@@ -128,9 +128,11 @@ To add Yarn or Corepack too, add `RUN npm install --global yarn corepack` before
 | Command | Description |
 | :--- | :--- |
 | `bridge [folder]` | Start Bridge for a project folder (opens the folder navigator if omitted). |
+| `bridge . --port <port>` | Bind the local MCP server to a specific port (`1–65535`, default `3000`; alias `-p <port>`, or `BRIDGE_PORT` env var). Fails if that port is already in use. |
 | `bridge . --mode=<mode>` | Start with an approval mode: `turbo`, `review`, `default` or `auto` (see [Approval Modes](#approval-modes)). |
 | `bridge setup` | One-time setup for a fixed URL via a Cloudflare named tunnel. |
 | `bridge rotate-token` | Replace the saved auth token. Connected AI clients must re-paste the new URL. |
+| `bridge --help` | Show CLI usage and available options (`-h`). |
 
 ---
 
@@ -156,7 +158,7 @@ Bridge features built-in zero-trust security:
 By default Bridge uses an ephemeral quick tunnel. If you want a stable, permanent domain, create a named Cloudflare tunnel and configure Bridge with its token:
 
 1. In **Cloudflare Zero Trust → Networks → Tunnels**, create a named tunnel and copy its token.
-2. Add a **Public Hostname** for that tunnel pointing to `http://localhost:3000`.
+2. Add a **Public Hostname** for that tunnel pointing to `http://localhost:3000` (or `http://localhost:<port>` if you launch Bridge with `--port <port>`).
 3. Run the one-time interactive setup:
 
 ```bash
@@ -297,7 +299,7 @@ Approval prompts (`[Y]`/`[N]`) always appear on top of every Overview view; whil
 
 * **Gemini keeps showing "Connecting to Bridge":** Check `~/.bridge/logs/server_requests.log`. If no new lines appear, the request never left Gemini, so resend your prompt. A `[CLIENT-ABORT]` or `[SSE-CLOSE]` line shows the connection dropped and why.
 * **Gemini keeps asking for permission:** See the Gemini tip under [Connecting to Any AI Client](#connecting-to-any-ai-client).
-* **Port 3000 is busy:** Quick tunnels pick a free port from 3001–3020 automatically. Named tunnels need port 3000, so only one Bridge can use a named tunnel at a time. Bridge only stops a Bridge server on port 3000 if the Bridge that started it has exited; it never stops another running Bridge or any other app.
+* **Port 3000 is busy:** Quick tunnels pick a free port from 3001–3020 automatically when no port is forced, or you can specify an explicit port up front with `bridge . --port <port>` (fails immediately if that port is taken). Named tunnels must match the local port configured in Cloudflare Zero Trust (`3000` by default), so only one Bridge can use a named tunnel at a time. Bridge only stops a Bridge server on the target port if the Bridge that started it has exited; it never stops another running Bridge or any other app.
 * **Selecting text in the dashboard:** Bridge listens for mouse clicks (for the `≡` button), so hold `Shift` while dragging to select text. `[C]` copies the MCP URL directly.
 * **Update banner:** Bridge checks npm on startup and shows an update only when a newer version exists. Upgrade with `npm install -g @markmayandi/bridge@latest`.
 

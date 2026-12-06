@@ -24,6 +24,13 @@ const {
   shouldEchoSentLine,
   shouldRingApprovalBell
 } = require('./secure-folder-mcp/attach-input');
+const {
+  DEFAULT_PORT,
+  FALLBACK_PORT_COUNT,
+  parseCliArgs,
+  formatCliHelp,
+  choosePort: resolveBridgePort
+} = require('./cli-port');
 
 // Lando Norris Signature LN4 Palette (#D2FF00 + Charcoal Grays)
 const C = {
@@ -198,7 +205,7 @@ async function runSetup() {
 
   process.stdout.write(`\n  ${C.voltBold}● BRIDGE SETUP${C.reset}\n`);
   process.stdout.write(`  ${C.slate}Creates a fixed MCP URL using a named Cloudflare tunnel.${C.reset}\n`);
-  process.stdout.write(`  ${C.slate}In Cloudflare Zero Trust, add a Public Hostname pointing to ${C.cyanBold}http://localhost:3000${C.reset}${C.slate}.${C.reset}\n`);
+  process.stdout.write(`  ${C.slate}In Cloudflare Zero Trust, add a Public Hostname pointing to ${C.cyanBold}http://localhost:${cliOptions.port}${C.reset}${C.slate}.${C.reset}\n`);
   process.stdout.write(`  ${C.slate}Bridge stores this token only in ${bridgeConfigPath}${C.reset}\n\n`);
 
   const tokenInput = await promptHidden(
@@ -504,16 +511,28 @@ const THICK_BAR = '━'.repeat(UI_WIDTH);
 const bar = THIN_BAR;
 const thickBar = THICK_BAR;
 
-const isLaunchFromBat = process.argv.includes('--launch');
-const rawCliArgs = process.argv.slice(2).filter(a => !a.startsWith('--'));
-const subcommand = rawCliArgs[0] ? rawCliArgs[0].toLowerCase() : '';
-const bridgeConfig = readBridgeConfig();
-let activeProjectDir = rawCliArgs[0] && subcommand !== 'setup' ? path.resolve(rawCliArgs[0]) : null;
-let mcpTunnelUrl = '';
 // Version comes from package.json so the UI always shows the installed release.
 const CURRENT_VERSION = (() => {
   try { return require('./package.json').version || '0.0.0'; } catch (e) { return '0.0.0'; }
 })();
+
+let cliOptions;
+try {
+  cliOptions = parseCliArgs(process.argv.slice(2), process.env);
+} catch (err) {
+  console.error('\n' + C.redBold + '● [INVALID PORT] ' + C.reset + err.message + '\n');
+  process.exit(1);
+}
+if (cliOptions.showHelp) {
+  process.stdout.write(formatCliHelp(CURRENT_VERSION));
+  process.exit(0);
+}
+
+const isLaunchFromBat = cliOptions.isLaunchFromBat;
+const subcommand = cliOptions.subcommand;
+const bridgeConfig = readBridgeConfig();
+let activeProjectDir = cliOptions.projectArg ? path.resolve(cliOptions.projectArg) : null;
+let mcpTunnelUrl = '';
 // Numeric semver compare: >0 if a is newer than b. Pre-release tags count as older.
 function compareVersions(a, b) {
   const parse = (v) => {
@@ -539,8 +558,8 @@ function loadOrCreateAuthToken() {
 }
 const bridgeAuthToken = subcommand === 'setup' || subcommand === 'rotate-token' ? '' : loadOrCreateAuthToken();
 const maskToken = (t) => (t ? `${t.slice(0, 6)}…${t.slice(-4)}` : '');
-// Port: named tunnels are configured for localhost:3000 in Cloudflare, quick tunnels can use any free port.
-let bridgePort = 3000;
+// Port: defaults to 3000 (or --port / -p / BRIDGE_PORT). Quick tunnels can fall back to 3001-3020 when using the default port.
+let bridgePort = cliOptions.port;
 let updateAvailable = null;
 
 function checkForUpdates() {
@@ -1321,7 +1340,7 @@ const APPROVAL_MODES = [
   { id: 'default', key: '3', name: 'DEFAULT', short: 'asks for deletes', desc: 'Asks for deletes, destructive git, secret files and new project folders.' },
   { id: 'auto', key: '4', name: 'AUTO', short: 'asks if not undoable', desc: 'Bridge decides by risk: asks only for actions it cannot undo.' }
 ];
-const modeFromFlag = (process.argv.find(a => a.startsWith('--mode=')) || '').split('=')[1];
+const modeFromFlag = cliOptions.mode;
 let approvalMode = APPROVAL_MODES.some(m => m.id === modeFromFlag) ? modeFromFlag : (bridgeConfig.approvalMode || 'default');
 const modeInfo = (id) => APPROVAL_MODES.find(m => m.id === id) || APPROVAL_MODES[2];
 
@@ -1539,9 +1558,6 @@ function freePort(port) {
   return { free: !blocked, otherBridge };
 }
 
-// Set when port 3000 is held by another Bridge that is still running (used in the error message).
-let otherBridgeOnDefaultPort = null;
-
 // Fast check (a few ms): try to bind the port ourselves on every address a listener could hold.
 // The PowerShell owner lookup takes ~1s per call, so it only runs when a port is really taken.
 function canBind(port, host) {
@@ -1557,22 +1573,6 @@ async function isPortFree(port) {
     if (!(await canBind(port, host))) return false;
   }
   return true;
-}
-
-async function choosePort(useNamedTunnel) {
-  if (await isPortFree(3000)) return 3000;
-  const result = freePort(3000);
-  otherBridgeOnDefaultPort = result.otherBridge;
-  if (result.free) {
-    // A stale server was stopped: give the OS a moment to release the port.
-    for (let i = 0; i < 20 && !(await isPortFree(3000)); i++) await new Promise(r => setTimeout(r, 100));
-    return 3000;
-  }
-  if (useNamedTunnel) return null; // the named tunnel's ingress points at localhost:3000
-  for (let p = 3001; p <= 3020; p++) {
-    if (await isPortFree(p)) return p;
-  }
-  return null;
 }
 
 function switchProjectDirectory(newPath) {
@@ -3280,7 +3280,7 @@ async function startBridge() {
   }
 
   // Step 1: Initial Centered Bridge Crossing Animation (Enabled by default on CLI and bat launch!)
-  const skipAnimation = process.argv.includes('--no-animation') || process.argv.includes('--fast');
+  const skipAnimation = cliOptions.skipAnimation;
   if (!skipAnimation) {
     await playInitialLoadingAnimation(1800);
   }
@@ -3307,23 +3307,38 @@ async function startBridge() {
     out.push(`${C.voltBold}${'━'.repeat(getFrameWidth())}${C.reset}`);
     paintFrame(out);
   }
-  const port = await choosePort(useNamedTunnel);
-  if (!port) {
+  const portResult = await resolveBridgePort({
+    basePort: cliOptions.port,
+    explicitPort: cliOptions.explicitPort,
+    useNamedTunnel,
+    isPortFree,
+    freePort
+  });
+  if (!portResult.port) {
     process.stdout.write('\x1b[?1000l\x1b[?1006l\x1b[?7h\x1b[?1049l\x1b[?25h');
-    if (useNamedTunnel && otherBridgeOnDefaultPort) {
-      console.error('\n' + C.redBold + '● [ALREADY RUNNING] ' + C.reset + `Another Bridge (PID ${otherBridgeOnDefaultPort}) is using port 3000.`);
-      console.error(C.slate + 'Your named tunnel always points to localhost:3000, so only one Bridge can run with it.\nClose the other Bridge window (or press [Q] in it), then start Bridge again.' + C.reset + '\n');
+    const targetPort = portResult.checkedPort;
+    if (portResult.otherBridge && (useNamedTunnel || cliOptions.explicitPort)) {
+      console.error('\n' + C.redBold + '● [ALREADY RUNNING] ' + C.reset + `Another Bridge (PID ${portResult.otherBridge}) is using port ${targetPort}.`);
+      console.error(C.slate + (useNamedTunnel
+        ? `Your named tunnel points to localhost:${targetPort}, so only one Bridge can run with it.\nClose the other Bridge window (or press [Q] in it), then start Bridge again.`
+        : 'Close the other Bridge window (or press [Q] in it), or start Bridge with a different --port.') + C.reset + '\n');
       process.exit(1);
     }
-    const owners = getPortOwners(3000).map(o => `PID ${o.pid}: ${o.cmd || '(unknown)'}`).join('\n    ');
-    console.error('\n' + C.redBold + '● [PORT BUSY] ' + C.reset + 'Port 3000 is used by another program, and Bridge will not stop it:');
-    console.error('    ' + owners);
-    console.error(C.slate + (useNamedTunnel
-      ? 'Your named tunnel points to localhost:3000. Stop that program, then start Bridge again.'
-      : 'No free port found between 3000 and 3020.') + C.reset + '\n');
+    const owners = getPortOwners(targetPort).map(o => `PID ${o.pid}: ${o.cmd || '(unknown)'}`).join('\n    ');
+    console.error('\n' + C.redBold + '● [PORT BUSY] ' + C.reset + `Port ${targetPort} is used by another program, and Bridge will not stop it:`);
+    if (owners) console.error('    ' + owners);
+    const busyHint = useNamedTunnel
+      ? `Your named tunnel points to localhost:${targetPort}. Stop that program, then start Bridge again.`
+      : cliOptions.explicitPort
+        ? 'Stop that program, or start Bridge with a different --port.'
+        : `No free port found between ${targetPort} and ${targetPort + FALLBACK_PORT_COUNT}.`;
+    console.error(C.slate + busyHint + C.reset + '\n');
     process.exit(1);
   }
-  bridgePort = port;
+  bridgePort = portResult.port;
+  if (useNamedTunnel && bridgePort !== DEFAULT_PORT) {
+    setFlash(`  ${C.cyanBold}● [CUSTOM PORT]${C.reset} ${C.white}Named tunnel expects Cloudflare Public Hostname → ${C.cyanBold}http://localhost:${bridgePort}${C.reset}`, 8000);
+  }
 
   // Step 4: Start MCP Server in background (supervised: restarted automatically if it crashes)
   startServerProcess();
