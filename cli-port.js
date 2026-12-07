@@ -73,6 +73,12 @@ function parseCliArgs(argv = [], env = process.env) {
       }
     } else if (arg.startsWith('--mode=')) {
       mode = arg.slice('--mode='.length);
+    } else if (arg === '--tunnel-health-interval') {
+      if (i + 1 < argv.length) {
+        i++;
+      }
+    } else if (arg === '--no-tunnel-health-check' || arg.startsWith('--tunnel-health-interval=')) {
+      // Handled by parseTunnelCliOptions in tunnel-manager.js.
     } else if (arg.startsWith('-')) {
       // Ignore unrecognized flags without consuming positional arguments.
     } else {
@@ -124,15 +130,18 @@ function formatCliHelp(version = '') {
     '  bridge rotate-token',
     '',
     'Options:',
-    '  -p, --port <port>       Local MCP HTTP port (1-65535, default: 3000; fails if busy)',
-    '      --mode=<mode>       Approval mode: turbo, review, default, auto',
-    '      --fast              Skip startup crossing animation (alias: --no-animation)',
-    '  -h, --help              Show this help message and exit',
+    '  -p, --port <port>                 Local MCP HTTP port (1-65535, default: 3000; fails if busy)',
+    '      --mode=<mode>                 Approval mode: turbo, review, default, auto',
+    '      --fast                        Skip startup crossing animation (alias: --no-animation)',
+    '      --tunnel-health-interval <s>  Quick-tunnel probe interval in seconds (default: 30; 0 disables)',
+    '      --no-tunnel-health-check      Disable periodic quick-tunnel health probing',
+    '  -h, --help                        Show this help message and exit',
     '',
     'Environment:',
-    '  BRIDGE_PORT             Default local MCP port (overridden by --port / -p)',
-    '  BRIDGE_TOKEN            Custom Bearer authentication token',
-    '  BRIDGE_HOST             Bind host for local MCP server (default: 127.0.0.1)',
+    '  BRIDGE_PORT                       Default local MCP port (overridden by --port / -p)',
+    '  BRIDGE_TOKEN                      Custom Bearer authentication token',
+    '  BRIDGE_HOST                       Bind host for local MCP server (default: 127.0.0.1)',
+    '  BRIDGE_TUNNEL_HEALTH_INTERVAL_MS  Quick-tunnel health probe interval in ms (0 disables)',
     ''
   ].join('\n');
 }

@@ -24,6 +24,7 @@ function cleanCliEnv(extra = {}) {
   const env = { ...process.env };
   delete env.BRIDGE_PORT;
   delete env.BRIDGE_HOST;
+  delete env.BRIDGE_TUNNEL_HEALTH_INTERVAL_MS;
   return { ...env, ...extra };
 }
 
@@ -87,6 +88,11 @@ test('parseCliArgs handles --port, -p, BRIDGE_PORT, and positional arguments', (
   assert.equal(parseCliArgs(['-h'], {}).showHelp, true);
   assert.equal(parseCliArgs(['--help'], { BRIDGE_PORT: 'invalid' }).showHelp, true);
 
+  const withTunnelFlags = parseCliArgs(['--tunnel-health-interval', '15', '--no-tunnel-health-check', '.'], {});
+  assert.equal(withTunnelFlags.projectArg, '.');
+  assert.equal(withTunnelFlags.subcommand, '.');
+  assert.equal(parseCliArgs(['--tunnel-health-interval=0', 'setup'], {}).subcommand, 'setup');
+
   assert.throws(() => parseCliArgs(['--port'], {}), /Missing value for --port/);
   assert.throws(() => parseCliArgs(['-p='], {}), /Missing value for -p/);
   assert.throws(() => parseCliArgs(['--port', '--fast'], {}), /Invalid port for --port/);
@@ -130,11 +136,14 @@ test('resolveBridgeHosts and formatHostPort handle IPv4, IPv6, wildcard, and bla
   assert.equal(formatHostPort('[::1]', 4545), '[::1]:4545');
 });
 
-test('formatCliHelp documents --port, -p, BRIDGE_PORT, and --help', () => {
+test('formatCliHelp documents --port, -p, BRIDGE_PORT, tunnel options, and --help', () => {
   const help = formatCliHelp('1.2.1');
   assert.match(help, /Bridge v1\.2\.1/);
   assert.match(help, /-p, --port <port>/);
+  assert.match(help, /--tunnel-health-interval <s>/);
+  assert.match(help, /--no-tunnel-health-check/);
   assert.match(help, /BRIDGE_PORT/);
+  assert.match(help, /BRIDGE_TUNNEL_HEALTH_INTERVAL_MS/);
   assert.match(help, /-h, --help/);
 });
 
@@ -244,10 +253,18 @@ test('bridge.js CLI handles --help and invalid --port cleanly without entering T
 
   const shortHelpRun = spawnSync(process.execPath, [BRIDGE_PATH, '-h'], {
     encoding: 'utf8',
-    env: cleanCliEnv({ BRIDGE_PORT: 'notaport' })
+    env: cleanCliEnv({ BRIDGE_PORT: 'notaport', BRIDGE_TUNNEL_HEALTH_INTERVAL_MS: 'bad' })
   });
   assert.equal(shortHelpRun.status, 0);
   assert.match(shortHelpRun.stdout, /Usage:/);
+
+  const badTunnelOpt = spawnSync(process.execPath, [BRIDGE_PATH, '--tunnel-health-interval', 'abc'], {
+    encoding: 'utf8',
+    env: cleanCliEnv()
+  });
+  assert.equal(badTunnelOpt.status, 1);
+  assert.match(badTunnelOpt.stderr, /INVALID OPTION/);
+  assert.doesNotMatch(badTunnelOpt.stdout, /\x1b\[\?1049h/);
 
   const badPort = spawnSync(process.execPath, [BRIDGE_PATH, '--port', 'notaport'], {
     encoding: 'utf8',
@@ -281,7 +298,7 @@ test('bridge.js fails strictly with PORT BUSY when explicit --port or BRIDGE_POR
   const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-cli-home-'));
   t.after(() => fs.rmSync(fakeHome, { recursive: true, force: true }));
 
-  const cliRun = spawnSync(process.execPath, [BRIDGE_PATH, __dirname, '--port', String(busyPort), '--fast'], {
+  const cliRun = spawnSync(process.execPath, [BRIDGE_PATH, '--tunnel-health-interval', '15', __dirname, '--port', String(busyPort), '--fast'], {
     encoding: 'utf8',
     env: cleanCliEnv({ HOME: fakeHome, USERPROFILE: fakeHome })
   });
