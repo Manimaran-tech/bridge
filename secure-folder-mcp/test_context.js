@@ -4,7 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
-const { mkdtemp, rm, readdir } = require('node:fs/promises');
+const { mkdtemp, rm, readdir, realpath } = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
@@ -140,7 +140,10 @@ test('server exposes compact_context / resume_context and appends notices over s
   });
   const call = async (name, args) => (await rpc('tools/call', { name, arguments: args })).result.content[0].text;
 
-  await rpc('initialize', { protocolVersion: '2024-11-05' });
+  const init = await rpc('initialize', { protocolVersion: '2024-11-05' });
+  assert.equal(typeof init.result.instructions, 'string');
+  assert.ok(init.result.instructions.includes(await realpath(root)));
+  assert.ok(init.result.instructions.includes('compact_context'));
   const { result } = await rpc('tools/list', {});
   const names = result.tools.map(tool => tool.name);
   assert.ok(names.includes('compact_context'));
