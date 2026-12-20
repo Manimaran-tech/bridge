@@ -48,7 +48,27 @@ let authToken = process.env.BRIDGE_TOKEN || process.env.BRIDGE_AUTH_TOKEN || nul
 let noAuth = false;
 let disableShell = false;
 let approvalModeFromCli = null;
-let currentPlan = []; // dsh-plan-mode
+const plansBySession = new Map(); // sessionId -> { items: [], updatedAt: number }
+const MAX_PLANS = 100;
+
+function getSessionPlan(sessionId = 'default') {
+  const key = (typeof sessionId === 'string' && sessionId.trim()) ? sessionId.trim().slice(0, 128) : 'default';
+  const entry = plansBySession.get(key);
+  if (!entry) return [];
+  entry.updatedAt = Date.now();
+  return entry.items;
+}
+
+function setSessionPlan(sessionId = 'default', items) {
+  const key = (typeof sessionId === 'string' && sessionId.trim()) ? sessionId.trim().slice(0, 128) : 'default';
+  if (!plansBySession.has(key) && plansBySession.size >= MAX_PLANS) {
+    const oldest = Array.from(plansBySession.entries())
+      .filter(([k]) => k !== 'default')
+      .sort((a, b) => a[1].updatedAt - b[1].updatedAt)[0];
+    if (oldest) plansBySession.delete(oldest[0]);
+  }
+  plansBySession.set(key, { items, updatedAt: Date.now() });
+}
 const fileBackups = new Map(); // dsh-atomic-write: path -> [previous_contents]
 const backgroundJobs = new Map(); // dsh-tool-jobs: jobId -> { proc, cmd, startTime, logs }
 let nextJobId = 1;
@@ -1683,7 +1703,7 @@ const prompts = [
 
 const contextCompactor = createContextCompactor({
   getRoot: () => rootDir,
-  getPlan: () => currentPlan,
+  getPlan: (sid) => getSessionPlan(sid),
   getJobs: () => Array.from(backgroundJobs.values()).map(j => j.record),
   budgetTokens: Number.isFinite(contextBudgetFromCli) ? contextBudgetFromCli : undefined
 });
@@ -1725,7 +1745,7 @@ RULES:
 // 4. Tool Execution Handlers
 // ==========================================
 
-async function handleToolCall(name, args) {
+async function handleToolCall(name, args, sessionId = 'default') {
   args = args || {};
   const ctx = { approved: false }; // one approval covers the whole tool call
 
@@ -2222,24 +2242,27 @@ async function handleToolCall(name, args) {
       const action = args.action;
       if (action === 'set') {
         if (!Array.isArray(args.plan_items)) throw new Error('plan_items must be an array of strings.');
-        currentPlan = args.plan_items.map((item, idx) => ({ id: idx + 1, task: item, completed: false }));
-        return `Plan initialized with ${currentPlan.length} milestones:\n` + currentPlan.map(p => `[ ] ${p.id}. ${p.task}`).join('\n');
+        const plan = args.plan_items.map((item, idx) => ({ id: idx + 1, task: item, completed: false }));
+        setSessionPlan(sessionId, plan);
+        return `Plan initialized with ${plan.length} milestones:\n` + plan.map(p => `[ ] ${p.id}. ${p.task}`).join('\n');
       } else if (action === 'complete_step') {
+        const plan = getSessionPlan(sessionId);
         const idx = args.step_index;
-        if (!idx || idx < 1 || idx > currentPlan.length) throw new Error(`Invalid step_index: ${idx}`);
-        currentPlan[idx - 1].completed = true;
-        return `Marked milestone #${idx} as completed.\nCurrent Plan Status:\n` + currentPlan.map(p => `[${p.completed ? 'x' : ' '}] ${p.id}. ${p.task}`).join('\n');
+        if (!idx || idx < 1 || idx > plan.length) throw new Error(`Invalid step_index: ${idx}`);
+        plan[idx - 1].completed = true;
+        return `Marked milestone #${idx} as completed.\nCurrent Plan Status:\n` + plan.map(p => `[${p.completed ? 'x' : ' '}] ${p.id}. ${p.task}`).join('\n');
       } else {
-        if (currentPlan.length === 0) return 'No active plan. Use action="set" with plan_items to initialize a plan.';
-        return 'Current Plan Status:\n' + currentPlan.map(p => `[${p.completed ? 'x' : ' '}] ${p.id}. ${p.task}`).join('\n');
+        const plan = getSessionPlan(sessionId);
+        if (plan.length === 0) return 'No active plan. Use action="set" with plan_items to initialize a plan.';
+        return 'Current Plan Status:\n' + plan.map(p => `[${p.completed ? 'x' : ' '}] ${p.id}. ${p.task}`).join('\n');
       }
     }
 
     // --- 7b. Context Compaction ---
     case 'compact_context':
-      return contextCompactor.compact(args);
+      return contextCompactor.compact(args, sessionId);
     case 'resume_context':
-      return contextCompactor.resume(args);
+      return contextCompactor.resume(args, sessionId);
 
     // --- 8. Core Filesystem Tools ---
     case 'select_project_folder': {
@@ -2648,7 +2671,20 @@ async function handleToolCall(name, args) {
 // 5. JSON-RPC Protocol Processor (Shared)
 // ==========================================
 
-async function processJsonRpcMessage(msg) {
+function resolveSessionKey(req, url, msg) {
+  const headerId = req && req.headers && req.headers['mcp-session-id'];
+  if (typeof headerId === 'string' && headerId.trim()) return headerId.trim().slice(0, 128);
+  const queryId = url && url.searchParams && url.searchParams.get('sessionId');
+  if (typeof queryId === 'string' && queryId.trim()) return queryId.trim().slice(0, 128);
+  // Clients like Gemini Web send per-task request IDs such as "81147902-40" without Mcp-Session-Id.
+  if (msg && typeof msg.id === 'string') {
+    const m = msg.id.match(/^([0-9a-f]{8,})-\d+$/i);
+    if (m) return m[1].toLowerCase();
+  }
+  return 'default';
+}
+
+async function processJsonRpcMessage(msg, sessionId = 'default') {
   const { id, method, params } = msg;
 
   if (method === 'initialize') {
@@ -2688,10 +2724,10 @@ async function processJsonRpcMessage(msg) {
     const { name, arguments: toolArgs } = params || {};
     // Meter tool traffic for auto-compaction; never let metering break a tool call.
     const withContextNotice = (text, isError) => {
-      try { return text + contextCompactor.recordCall(name, toolArgs, text, isError); } catch (e) { return text; }
+      try { return text + contextCompactor.recordCall(name, toolArgs, text, isError, sessionId); } catch (e) { return text; }
     };
     try {
-      const resultText = await handleToolCall(name, toolArgs);
+      const resultText = await handleToolCall(name, toolArgs, sessionId);
       const text = typeof resultText === 'string' ? resultText : JSON.stringify(resultText);
       return {
         jsonrpc: '2.0',
@@ -2724,7 +2760,7 @@ async function processJsonRpcMessage(msg) {
         id,
         result: {
           description: 'Resume from the latest Bridge context checkpoint',
-          messages: [{ role: 'user', content: { type: 'text', text: `${getHarnessInstructions()}\n\n${contextCompactor.resume({})}` } }]
+          messages: [{ role: 'user', content: { type: 'text', text: `${getHarnessInstructions()}\n\n${contextCompactor.resume({}, sessionId)}` } }]
         }
       };
     }
@@ -2849,6 +2885,7 @@ function startHttpServer(port) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -3103,6 +3140,11 @@ function startHttpServer(port) {
 
         const sessionId = url.searchParams.get('sessionId') || req.headers['mcp-session-id'];
         const isLegacySseSession = Boolean(sessionId && sseSessions.has(sessionId));
+        const sessionKey = resolveSessionKey(req, url, msg);
+        const isInitWithoutHeader = Boolean(msg && msg.method === 'initialize' && !(req.headers && req.headers['mcp-session-id']));
+        const issuedSessionId = isInitWithoutHeader
+          ? (crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex'))
+          : null;
 
         // Streamable HTTP: for tool calls from clients that accept SSE (e.g. Gemini),
         // answer the POST with an event stream and send keepalive comments while the
@@ -3144,7 +3186,7 @@ function startHttpServer(port) {
 
         let response;
         try {
-          response = await processJsonRpcMessage(msg);
+          response = await processJsonRpcMessage(msg, issuedSessionId || sessionKey);
         } catch (err) {
           response = msg && msg.id !== undefined
             ? { jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: `Internal error: ${err.message}` } }
@@ -3169,7 +3211,9 @@ function startHttpServer(port) {
 
         if (response) {
           if (isLegacySseSession) sendToSse(sessionId, response);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+          const headers = { 'Content-Type': 'application/json' };
+          if (issuedSessionId) headers['Mcp-Session-Id'] = issuedSessionId;
+          res.writeHead(200, headers);
           res.end(JSON.stringify(response));
         } else {
           res.writeHead(204);
