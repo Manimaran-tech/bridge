@@ -2883,7 +2883,7 @@ function startHttpServer(port) {
     }
 
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', '*');
     res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
 
@@ -3220,6 +3220,23 @@ function startHttpServer(port) {
           res.end();
         }
       });
+      return;
+    }
+
+    if (req.method === 'DELETE' && (url.pathname === '/mcp' || url.pathname === '/' || url.pathname === '/sse')) {
+      const sid = String(req.headers['mcp-session-id'] || url.searchParams.get('sessionId') || '').trim();
+      if (sid && sseSessions.has(sid)) {
+        const entry = sseSessions.get(sid);
+        clearInterval(entry.keepAlive);
+        sseSessions.delete(sid);
+        try { if (!entry.res.writableEnded) entry.res.end(); } catch (e) {}
+      }
+      if (sid && sid !== 'default') {
+        plansBySession.delete(sid);
+      }
+      appendRequestLog(`[SESSION-DELETE] ${new Date().toISOString()} DELETE ${url.pathname}${sid ? ' session=' + sid.slice(0, 16) : ''}\n`);
+      res.writeHead(204);
+      res.end();
       return;
     }
 

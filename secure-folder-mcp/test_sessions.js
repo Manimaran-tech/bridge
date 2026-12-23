@@ -165,4 +165,19 @@ test('HTTP MCP issues Mcp-Session-Id and isolates concurrent task ID prefixes', 
     params: { name: 'manage_plan', arguments: { action: 'get' } }
   });
   assert.doesNotMatch(smallB.body.result.content[0].text, /Bridge context notice/);
+
+  // DELETE /mcp enforces auth (401) and cleans up session (204)
+  const delStatus = (authHeader, sid) => new Promise((resolve, reject) => {
+    const headers = {};
+    if (authHeader) headers.Authorization = authHeader;
+    if (sid) headers['Mcp-Session-Id'] = sid;
+    const req = http.request({ hostname: '127.0.0.1', port, path: '/mcp', method: 'DELETE', headers }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(await delStatus(null, initRes.headers['mcp-session-id']), 401);
+  assert.equal(await delStatus(`Bearer ${token}`, initRes.headers['mcp-session-id']), 204);
 });
