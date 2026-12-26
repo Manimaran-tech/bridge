@@ -136,6 +136,7 @@ const IGNORED_DIRS = new Set([
   'coverage', '.venv', 'venv', '__pycache__', '.pytest_cache'
 ]);
 
+const SAFE_ENV_TEMPLATES = /^\.env\.(example|sample|template|dist)$/i;
 const SENSITIVE_PATTERNS = [
   /^\.env($|\..+)/i,
   /\.pem$/i,
@@ -812,12 +813,8 @@ function validateAndResolve(requestedPath, allowNonExistent = false) {
   }
 
   const baseName = path.basename(resolved);
-  if (!allowEnvFiles) {
-    for (const pat of SENSITIVE_PATTERNS) {
-      if (pat.test(baseName)) {
-        throw new Error(`Security Violation: Access to sensitive file "${baseName}" is blocked by security policy.`);
-      }
-    }
+  if (isSensitiveName(baseName)) {
+    throw new Error(`Security Violation: Access to sensitive file "${baseName}" is blocked by security policy.`);
   }
 
   const exists = fs.existsSync(resolved);
@@ -856,6 +853,7 @@ function isInsideRoot(absPath) {
 
 function isSensitiveName(baseName) {
   if (allowEnvFiles) return false;
+  if (SAFE_ENV_TEMPLATES.test(baseName)) return false;
   return SENSITIVE_PATTERNS.some(pat => pat.test(baseName));
 }
 
@@ -997,6 +995,72 @@ function readTextFileLimited(resolved, size) {
   } finally {
     fs.closeSync(fd);
   }
+}
+
+const MAX_CMD_OUTPUT_CHARS = 32000;
+function capCommandOutput(text, maxChars = MAX_CMD_OUTPUT_CHARS) {
+  const s = String(text || '');
+  if (s.length <= maxChars) return s;
+  const headChars = Math.min(10000, Math.floor(maxChars * 0.32));
+  const tailChars = Math.max(0, maxChars - headChars);
+  const omitted = s.length - headChars - tailChars;
+  return `${s.slice(0, headChars)}\n\n... [Output truncated: omitted ${omitted} chars of ${s.length} total to save context; redirect to a file or filter with grep/tail if needed.] ...\n\n${s.slice(s.length - tailChars)}`;
+}
+
+function globToRegExp(pattern) {
+  let re = '^';
+  const norm = String(pattern || '').replace(/\\/g, '/');
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm[i];
+    if (ch === '*') {
+      if (norm[i + 1] === '*') {
+        if (norm[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 2;
+        } else {
+          re += '.*';
+          i += 1;
+        }
+      } else {
+        re += '[^/]*';
+      }
+    } else if (ch === '?') {
+      re += '[^/]';
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      re += '\\' + ch;
+    } else {
+      re += ch;
+    }
+  }
+  re += '$';
+  return new RegExp(re, 'i');
+}
+
+function applySingleEdit(content, target, replacement, replaceAll, filePath) {
+  if (content.includes(target)) {
+    return { updated: literalReplace(content, target, replacement, replaceAll) };
+  }
+  // Retry with file's dominant EOL if line endings differ between snippet and disk.
+  const fileEol = content.includes('\r\n') ? '\r\n' : '\n';
+  const normTarget = target.replace(/\r?\n/g, fileEol);
+  if (normTarget !== target && content.includes(normTarget)) {
+    const normReplacement = replacement.replace(/\r?\n/g, fileEol);
+    return { updated: literalReplace(content, normTarget, normReplacement, replaceAll) };
+  }
+  // Build a helpful mismatch error with candidate line numbers.
+  const firstLine = target.split(/\r?\n/).map(l => l.trim()).find(Boolean);
+  let hint = '';
+  if (firstLine && firstLine.length >= 3) {
+    const lines = content.split(/\r?\n/);
+    const hits = [];
+    for (let i = 0; i < lines.length && hits.length < 5; i++) {
+      if (lines[i].includes(firstLine)) hits.push(i + 1);
+    }
+    if (hits.length) {
+      hint = ` First non-empty target line matched at line(s): ${hits.join(', ')}.`;
+    }
+  }
+  return { error: `Target snippet not found in "${filePath}". Check whitespace and indentation.${hint}` };
 }
 
 // String.replace treats "$&", "$1", "$'" in a plain replacement string as special codes;
@@ -1302,7 +1366,7 @@ const tools = [
   },
   {
     name: 'edit_file',
-    description: 'Bridge Surgical Editor: Atomically replaces a specific text snippet inside an existing file. Automatically creates an undo snapshot before modifying.',
+    description: 'Bridge Surgical Editor: Atomically replaces one snippet (target/replacement) or multiple snippets (edits array) inside an existing file. Validates all edits before writing and creates an undo snapshot.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1312,14 +1376,31 @@ const tools = [
         },
         target: {
           type: 'string',
-          description: 'Exact existing code snippet to replace (must match whitespace exactly).'
+          description: 'Exact existing code snippet to replace (for single edit).'
         },
         replacement: {
           type: 'string',
-          description: 'New code snippet to replace the target with.'
+          description: 'New code snippet to replace the target with (for single edit).'
+        },
+        replace_all: {
+          type: 'boolean',
+          description: 'Replace all occurrences of target (default: false).'
+        },
+        edits: {
+          type: 'array',
+          description: 'Optional list of atomic sequential edits. All edits are validated before any change is written.',
+          items: {
+            type: 'object',
+            properties: {
+              target: { type: 'string', description: 'Exact snippet to replace.' },
+              replacement: { type: 'string', description: 'Replacement text.' },
+              replace_all: { type: 'boolean', description: 'Replace all occurrences.' }
+            },
+            required: ['target', 'replacement']
+          }
         }
       },
-      required: ['path', 'target', 'replacement']
+      required: ['path']
     }
   },
   {
@@ -1575,13 +1656,13 @@ const tools = [
   },
   {
     name: 'search_files',
-    description: 'Searches for text or regex patterns across all code files inside the project folder.',
+    description: 'Searches for text or regex patterns across code files inside the project folder. Case-insensitive plain text by default; set regex=true for regex or include_hidden=true to include dotfiles/folders like .worktrees or .github (.git is always skipped).',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'Text string or regex pattern to search for.'
+          description: 'Text string or regex pattern (when regex=true) to search for.'
         },
         path: {
           type: 'string',
@@ -1589,10 +1670,52 @@ const tools = [
         },
         file_extension: {
           type: 'string',
-          description: 'Optional extension filter (e.g. ".py", ".js", ".html").'
+          description: 'Optional extension filter (e.g. ".py", ".js", ".dart", ".go").'
+        },
+        regex: {
+          type: 'boolean',
+          description: 'Treat query as a JavaScript regular expression (default: false).'
+        },
+        case_sensitive: {
+          type: 'boolean',
+          description: 'Match case sensitively (default: false).'
+        },
+        include_hidden: {
+          type: 'boolean',
+          description: 'Include hidden files/directories such as .worktrees or .github (.git is always skipped; default: false).'
+        },
+        max_results: {
+          type: 'number',
+          description: 'Maximum matches to return (default: 60, max: 150).'
         }
       },
       required: ['query']
+    }
+  },
+  {
+    name: 'find_files',
+    description: 'Finds files by glob pattern (e.g. "*.dart", "**/*route*.go") or filename substring without guessing paths. Set include_hidden=true to search inside .worktrees or .github (.git is always skipped).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: {
+          type: 'string',
+          description: 'Glob pattern (supports **, *, ?) or case-insensitive path substring.'
+        },
+        path: {
+          type: 'string',
+          description: 'Sub-directory to search within (default: root ".").'
+        },
+        include_hidden: {
+          type: 'boolean',
+          description: 'Include hidden directories/files such as .worktrees or .github (.git is always skipped; default: false).'
+        },
+        max_results: {
+          type: 'number',
+          description: 'Maximum files to return (default: 100, max: 300).'
+        }
+      },
+      required: ['pattern']
     }
   },
   {
@@ -1643,6 +1766,7 @@ const READ_ONLY_TOOLS = new Set([
   'read_file',
   'read_files',
   'search_files',
+  'find_files',
   'get_file_info'
 ]);
 for (const tool of tools) {
@@ -1824,7 +1948,7 @@ async function handleToolCall(name, args, sessionId = 'default') {
           const combinedErr = extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr;
           if (combinedErr && combinedErr.trim()) output += `STDERR:\n${combinedErr.trim()}\n`;
           if (!output) output = '(Command exited with no output)';
-          resolve(`[Bridge Execution]\nCommand: ${cmd}\nExit Code: ${exitCode}\nDirectory: ${rootDir}\n\n${output.trim()}`);
+          resolve(`[Bridge Execution]\nCommand: ${cmd}\nExit Code: ${exitCode}\nDirectory: ${rootDir}\n\n${capCommandOutput(output.trim())}`);
         };
 
         const timer = setTimeout(() => {
@@ -2085,22 +2209,40 @@ async function handleToolCall(name, args, sessionId = 'default') {
       if (isBinaryFile(resolved)) throw new Error(`Cannot edit binary file "${filePath}".`);
 
       const content = fs.readFileSync(resolved, 'utf-8');
-      const target = args.old_string !== undefined ? args.old_string : (args.old_str !== undefined ? args.old_str : args.target);
-      const replacement = args.new_string !== undefined ? args.new_string : (args.new_str !== undefined ? args.new_str : (args.replacement !== undefined ? args.replacement : ''));
-      const replaceAll = args.replace_all || false;
+      const editList = Array.isArray(args.edits) && args.edits.length > 0
+        ? args.edits.map(e => ({
+            target: e && (e.old_string !== undefined ? e.old_string : (e.old_str !== undefined ? e.old_str : e.target)),
+            replacement: e && (e.new_string !== undefined ? e.new_string : (e.new_str !== undefined ? e.new_str : (e.replacement !== undefined ? e.replacement : ''))),
+            replaceAll: Boolean(e && e.replace_all)
+          }))
+        : [{
+            target: args.old_string !== undefined ? args.old_string : (args.old_str !== undefined ? args.old_str : args.target),
+            replacement: args.new_string !== undefined ? args.new_string : (args.new_str !== undefined ? args.new_str : (args.replacement !== undefined ? args.replacement : '')),
+            replaceAll: Boolean(args.replace_all)
+          }];
 
-      if (!target) throw new Error('old_string or target parameter is required.');
-      if (!content.includes(target)) {
-        throw new Error(`Target snippet not found in "${filePath}". Check whitespace and indentation.`);
+      let updated = content;
+      for (let i = 0; i < editList.length; i++) {
+        const item = editList[i];
+        if (!item.target) {
+          throw new Error(editList.length > 1 ? `Edit #${i + 1} is missing target/old_string.` : 'old_string or target parameter is required.');
+        }
+        const applied = applySingleEdit(updated, item.target, item.replacement, item.replaceAll, filePath);
+        if (applied.error) {
+          throw new Error(editList.length > 1 ? `Edit #${i + 1}/${editList.length} failed (no changes written): ${applied.error}` : applied.error);
+        }
+        updated = applied.updated;
       }
 
       assertWritable(resolved);
       await gate(ctx, 'write', 'Edit file', path.relative(rootDir, resolved), 'changes a file (undo with revert_file)');
-      const updated = literalReplace(content, target, replacement, replaceAll);
       saveSnapshot(resolved, content);
       atomicWriteFile(resolved, updated);
       recordAndEmitFileChange({ op: 'modify', resolved, tool: name, before: content, after: updated });
-      return replaceAll
+      if (editList.length > 1) {
+        return `The file ${filePath} has been updated with ${editList.length} atomic edits. (Snapshot saved. Can revert with revert_file).`;
+      }
+      return editList[0].replaceAll
         ? `The file ${filePath} has been updated. All occurrences were successfully replaced.`
         : `The file ${filePath} has been updated successfully. (Snapshot saved. Can revert with revert_file).`;
     }
@@ -2597,23 +2739,48 @@ async function handleToolCall(name, args, sessionId = 'default') {
       const targetRel = args.path || '.';
       const query = args.query;
       const extFilter = args.file_extension ? args.file_extension.toLowerCase() : null;
+      const useRegex = Boolean(args.regex);
+      const caseSensitive = Boolean(args.case_sensitive);
+      const includeHidden = Boolean(args.include_hidden);
+      const maxResults = Math.min(Math.max(1, parseInt(args.max_results, 10) || 60), 150);
       const resolved = validateAndResolve(targetRel);
 
       const matches = [];
-      const MAX_MATCHES = 40;
+      let truncated = false;
 
       if (!query || typeof query !== 'string') throw new Error('query parameter is required.');
+      let matcher;
+      if (useRegex) {
+        let re;
+        try {
+          re = new RegExp(query, caseSensitive ? '' : 'i');
+        } catch (err) {
+          throw new Error(`Invalid regex "${query}": ${err.message}`);
+        }
+        matcher = (line) => re.test(line);
+      } else {
+        const needle = caseSensitive ? query : query.toLowerCase();
+        matcher = (line) => (caseSensitive ? line : line.toLowerCase()).includes(needle);
+      }
+
       let filesScanned = 0;
       const MAX_FILES_SCANNED = 5000;
 
       function searchDir(currentDir, depth) {
-        if (matches.length >= MAX_MATCHES || depth > 25) return;
+        if (matches.length >= maxResults || depth > 25) {
+          if (matches.length >= maxResults) truncated = true;
+          return;
+        }
         let entries;
         try { entries = fs.readdirSync(currentDir, { withFileTypes: true }); } catch (e) { return; }
 
         for (const entry of entries) {
-          if (matches.length >= MAX_MATCHES || filesScanned >= MAX_FILES_SCANNED) break;
-          if (entry.name.startsWith('.')) continue;
+          if (matches.length >= maxResults || filesScanned >= MAX_FILES_SCANNED) {
+            if (matches.length >= maxResults) truncated = true;
+            break;
+          }
+          if (entry.name === '.git') continue;
+          if (!includeHidden && entry.name.startsWith('.')) continue;
           // Never follow links: a link inside the project could point at files outside it.
           if (entry.isSymbolicLink()) continue;
           if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
@@ -2636,8 +2803,11 @@ async function handleToolCall(name, args, sessionId = 'default') {
               const fileContent = fs.readFileSync(fullPath, 'utf-8');
               const lines = fileContent.split(/\r?\n/);
               for (let i = 0; i < lines.length; i++) {
-                if (matches.length >= MAX_MATCHES) break;
-                if (lines[i].includes(query)) {
+                if (matches.length >= maxResults) {
+                  truncated = true;
+                  break;
+                }
+                if (matcher(lines[i])) {
                   const rel = path.relative(rootDir, fullPath).replace(/\\/g, '/');
                   matches.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 300)}`);
                 }
@@ -2650,7 +2820,65 @@ async function handleToolCall(name, args, sessionId = 'default') {
       if (!fs.statSync(resolved).isDirectory()) throw new Error(`"${targetRel}" is not a directory.`);
       searchDir(resolved, 0);
       if (matches.length === 0) return `No matches found for "${query}".`;
-      return `Search results for "${query}":\n\n${matches.join('\n')}`;
+      const suffix = truncated ? `\n\n[Results capped at ${maxResults}. Narrow with "path", "file_extension", or a more specific query.]` : '';
+      return `Search results for "${query}":\n\n${matches.join('\n')}${suffix}`;
+    }
+
+    case 'find_files': {
+      const targetRel = args.path || '.';
+      const pattern = args.pattern;
+      const includeHidden = Boolean(args.include_hidden);
+      const maxResults = Math.min(Math.max(1, parseInt(args.max_results, 10) || 100), 300);
+      if (!pattern || typeof pattern !== 'string') throw new Error('pattern parameter is required.');
+      const resolved = validateAndResolve(targetRel);
+      if (!fs.statSync(resolved).isDirectory()) throw new Error(`"${targetRel}" is not a directory.`);
+
+      const normPattern = pattern.replace(/\\/g, '/');
+      const isGlob = normPattern.includes('*') || normPattern.includes('?');
+      const hasSlash = normPattern.includes('/');
+      const re = isGlob ? globToRegExp(hasSlash ? normPattern : `**/${normPattern}`) : null;
+      const needle = normPattern.toLowerCase();
+
+      const found = [];
+      let truncated = false;
+
+      function walkFind(currentDir, depth) {
+        if (found.length >= maxResults || depth > 25) {
+          if (found.length >= maxResults) truncated = true;
+          return;
+        }
+        let entries;
+        try { entries = fs.readdirSync(currentDir, { withFileTypes: true }); } catch (e) { return; }
+        for (const entry of entries) {
+          if (found.length >= maxResults) {
+            truncated = true;
+            break;
+          }
+          if (entry.name === '.git') continue;
+          if (!includeHidden && entry.name.startsWith('.')) continue;
+          if (entry.isSymbolicLink()) continue;
+          if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
+
+          const fullPath = path.join(currentDir, entry.name);
+          if (entry.isDirectory()) {
+            try { if (!isInsideRoot(fs.realpathSync(fullPath))) continue; } catch (e) { continue; }
+            walkFind(fullPath, depth + 1);
+          } else if (entry.isFile()) {
+            if (isSensitiveName(entry.name)) continue;
+            const relFromRoot = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+            const relFromStart = path.relative(resolved, fullPath).replace(/\\/g, '/');
+            const matched = re
+              ? (re.test(relFromStart) || re.test(relFromRoot) || (!hasSlash && re.test(entry.name)))
+              : relFromRoot.toLowerCase().includes(needle);
+            if (matched) found.push(relFromRoot);
+          }
+        }
+      }
+
+      walkFind(resolved, 0);
+      if (found.length === 0) return `No files matching "${pattern}" found in "${targetRel}".`;
+      const suffix = truncated ? `\n\n[Results capped at ${maxResults}. Narrow with "path" or a more specific pattern.]` : '';
+      return `Files matching "${pattern}" (${found.length}):\n\n${found.join('\n')}${suffix}`;
     }
 
     case 'get_file_info': {
