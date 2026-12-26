@@ -15,6 +15,7 @@
     "secure-folder-mcp/server.js",
     "secure-folder-mcp/attach-input.js",
     "secure-folder-mcp/context-compactor.js",
+    "secure-folder-mcp/mcp-aggregator.js",
     "secure-folder-mcp/package.json",
     "secure-folder-mcp/configure_tunnel.bat",
     "secure-folder-mcp/configure_tunnel.ps1"
@@ -32,6 +33,7 @@
     "test:git": "node --test secure-folder-mcp/test_git_tools.js",
     "test:sessions": "node --test secure-folder-mcp/test_sessions.js",
     "test:tools": "node --test secure-folder-mcp/test_tool_reliability.js",
+    "test:mcp": "node --test secure-folder-mcp/test_mcp_aggregator.js",
     "test:cloudflared": "node --test cloudflared.test.js",
     "test:tunnel": "node --test tunnel-manager.test.js"
   },

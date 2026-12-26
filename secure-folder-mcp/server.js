@@ -33,6 +33,7 @@ const BRIDGE_VERSION = (() => {
 })();
 const { exec, execFile, spawn, execSync } = require('child_process');
 const { createContextCompactor } = require('./context-compactor');
+const { createMcpAggregator } = require('./mcp-aggregator');
 
 // ==========================================
 // 1. State & CLI Parsing
@@ -77,6 +78,7 @@ const activeProcesses = new Map(); // id ('cmd-n' | 'job-n') -> process record f
 const sessionFileChanges = new Map(); // relPath -> session change summary for snapshot-request
 let sessionChangeBytes = 0;
 let contextBudgetFromCli = null;
+let mcpConfigFromCli = null;
 
 for (let i = 0; i < args.length; i++) {
   const arg = args[i];
@@ -98,6 +100,10 @@ for (let i = 0; i < args.length; i++) {
     contextBudgetFromCli = parseInt(args[++i], 10);
   } else if (arg.startsWith('--context-budget=')) {
     contextBudgetFromCli = parseInt(arg.split('=')[1], 10);
+  } else if (arg === '--mcp-config') {
+    mcpConfigFromCli = args[++i] || null;
+  } else if (arg.startsWith('--mcp-config=')) {
+    mcpConfigFromCli = arg.slice('--mcp-config='.length) || null;
   } else if (arg === '--disable-shell') {
     disableShell = true;
   } else if (!arg.startsWith('-') && !rootDir) {
@@ -1750,6 +1756,21 @@ const tools = [
       },
       required: ['path']
     }
+  },
+  {
+    name: 'mcp_servers',
+    description: 'Inspect status of configured external MCP servers ("status") or reload ~/.bridge/mcp_servers.json ("reload"). Reload restarts child processes and requires approval in review mode.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'reload'],
+          description: 'status (default) or reload.',
+          default: 'status'
+        }
+      }
+    }
   }
 ];
 
@@ -1796,6 +1817,8 @@ for (const tool of tools) {
     tool.annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
   } else if (tool.name === 'select_project_folder') {
     tool.annotations ={ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+  } else if (tool.name === 'mcp_servers') {
+    tool.annotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
   } else if (tool.name === 'fetch_web_documentation') {
     tool.annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
   }
@@ -1832,7 +1855,22 @@ const contextCompactor = createContextCompactor({
   budgetTokens: Number.isFinite(contextBudgetFromCli) ? contextBudgetFromCli : undefined
 });
 
+const mcpAggregator = createMcpAggregator({
+  configPath: mcpConfigFromCli || undefined,
+  getRoot: () => rootDir,
+  log: logInfo
+});
+
+process.on('exit', () => {
+  try { mcpAggregator.shutdown(); } catch (e) {}
+});
+
 function getHarnessInstructions() {
+  const mcpStatus = mcpAggregator.status();
+  const enabledMcp = (mcpStatus.servers || []).filter(s => s.enabled);
+  const mcpSection = enabledMcp.length
+    ? `\n\nEXTERNAL MCP SERVERS:\nConfigured servers: ${enabledMcp.map(s => `${s.name} (${s.prefix}__*)`).join(', ')}. Use "mcp_servers" to inspect status or reload config.`
+    : '';
   return `You are operating as an autonomous software engineering agent running inside the Bridge local coding harness environment.
 
 ACTIVE WORKSPACE:
@@ -1864,7 +1902,7 @@ RULES:
   }[approvalMode]} Prefer "delete_file" for deletes (recoverable from the Bridge trash). If something is denied, do not retry it; continue another way or ask the user.
 9. Safety Policy: Commands that damage the system (disk formatting, shutdown, registry or security changes, privilege elevation, piping downloads into a shell, encoded payloads) are blocked. Do not try to work around a blocked command.
 10. pwsh runs PowerShell, execute_command runs the default system shell (cmd.exe on Windows).
-11. Context: Bridge meters the tool output in this chat. When a tool result ends with "[Bridge context notice]", call "compact_context" with a thorough summary (goal, decisions, progress, next steps), then rely on that checkpoint instead of earlier output. If the user wants to continue earlier work in a new chat, call "resume_context" first.`;
+11. Context: Bridge meters the tool output in this chat. When a tool result ends with "[Bridge context notice]", call "compact_context" with a thorough summary (goal, decisions, progress, next steps), then rely on that checkpoint instead of earlier output. If the user wants to continue earlier work in a new chat, call "resume_context" first.${mcpSection}`;
 }
 
 // ==========================================
@@ -2892,7 +2930,26 @@ async function handleToolCall(name, args, sessionId = 'default') {
       }, null, 2);
     }
 
+    case 'mcp_servers': {
+      const action = (args.action || 'status').toLowerCase();
+      if (action === 'reload') {
+        if (isReadOnly) throw new Error('Server running in read-only mode.');
+        await gate(ctx, 'command', 'Reload MCP servers', 'mcp_servers reload', 'Restarts configured external MCP servers and fetches their tool schemas.');
+        return JSON.stringify(await mcpAggregator.reload(), null, 2);
+      }
+      return JSON.stringify(mcpAggregator.status(), null, 2);
+    }
+
     default:
+      if (mcpAggregator.hasTool(name)) {
+        const meta = mcpAggregator.getToolMeta(name);
+        if (!meta || !meta.annotations || !meta.annotations.readOnlyHint) {
+          if (isReadOnly) throw new Error('Server running in read-only mode.');
+          const kind = (!meta || !meta.annotations || meta.annotations.destructiveHint !== false) ? 'delete-other' : 'command';
+          await gate(ctx, kind, 'External MCP tool', name, `Runs external MCP tool "${meta ? meta.rawName : name}" on server "${meta ? meta.serverName : 'unknown'}".`);
+        }
+        return await mcpAggregator.callTool(name, args);
+      }
       throw new Error(`Unknown tool: ${name}`);
   }
 }
@@ -2948,7 +3005,8 @@ async function processJsonRpcMessage(msg, sessionId = 'default') {
   }
 
   if (method === 'tools/list') {
-    return { jsonrpc: '2.0', id, result: { tools } };
+    const externalTools = await mcpAggregator.listTools();
+    return { jsonrpc: '2.0', id, result: { tools: [...tools, ...externalTools] } };
   }
 
   if (method === 'tools/call') {

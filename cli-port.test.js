@@ -340,3 +340,11 @@ test('bridge.js detects ports occupied on IPv6 loopback (::1)', async (t) => {
   assert.equal(run.status, 1);
   assert.match(run.stderr, new RegExp(`PORT BUSY.*Port ${busyPort}`));
 });
+
+test('parseCliArgs recognizes mcp subcommand without treating it as project folder', () => {
+  const res = parseCliArgs(['mcp', 'init'], {});
+  assert.equal(res.subcommand, 'mcp');
+  assert.equal(res.projectArg, null);
+  assert.deepEqual(res.positionalArgs, ['mcp', 'init']);
+  assert.match(formatCliHelp('1.2.1'), /bridge mcp \[init\]/);
+});

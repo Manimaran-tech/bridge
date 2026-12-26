@@ -498,7 +498,7 @@ function loadOrCreateAuthToken() {
   try { writeBridgeConfig({ authToken: fresh }); } catch (e) {}
   return fresh;
 }
-const bridgeAuthToken = subcommand === 'setup' || subcommand === 'rotate-token' ? '' : loadOrCreateAuthToken();
+const bridgeAuthToken = subcommand === 'setup' || subcommand === 'rotate-token' || subcommand === 'mcp' ? '' : loadOrCreateAuthToken();
 const maskToken = (t) => (t ? `${t.slice(0, 6)}…${t.slice(-4)}` : '');
 // Port: defaults to 3000 (or --port / -p / BRIDGE_PORT). Quick tunnels can fall back to 3001-3020 when using the default port.
 let bridgePort = cliOptions.port;
@@ -4323,10 +4323,63 @@ process.on('unhandledRejection', (reason) => {
   console.error('\n' + C.redBold + '● [UNHANDLED REJECTION] ' + C.reset + reason);
 });
 
+function runMcpCli(subArgs) {
+  const mcpConfigPath = process.env.BRIDGE_MCP_CONFIG || path.join(bridgeHomeDir, 'mcp_servers.json');
+  const action = (subArgs[0] || 'list').toLowerCase();
+  if (action === 'init') {
+    fs.mkdirSync(bridgeHomeDir, { recursive: true, mode: 0o700 });
+    if (fs.existsSync(mcpConfigPath)) {
+      console.log(`\n  ${C.cyanBold}● [EXISTS]${C.reset} ${mcpConfigPath} already exists (not overwritten).\n`);
+      return;
+    }
+    const template = JSON.stringify({ mcpServers: {} }, null, 2) + '\n';
+    fs.writeFileSync(mcpConfigPath, template, { mode: 0o600 });
+    try { fs.chmodSync(mcpConfigPath, 0o600); } catch (e) {}
+    console.log(`\n  ${C.voltBold}● [CREATED]${C.reset} ${mcpConfigPath}`);
+    console.log(`  ${C.slate}Add any stdio or HTTP MCP servers under "mcpServers", then restart Bridge or call tool "mcp_servers" with action="reload".${C.reset}\n`);
+    return;
+  }
+  console.log(`\n  ${C.voltBold}● BRIDGE MCP SERVERS${C.reset}`);
+  console.log(`  ${C.slate}Config: ${mcpConfigPath}${C.reset}\n`);
+  if (!fs.existsSync(mcpConfigPath)) {
+    console.log(`  ${C.slate}No config file yet. Run \`bridge mcp init\` to create one.${C.reset}\n`);
+    return;
+  }
+  const { createMcpAggregator } = require('./secure-folder-mcp/mcp-aggregator');
+  const st = createMcpAggregator({ configPath: mcpConfigPath }).status();
+  if (st.configError) {
+    console.error(`  ${C.redBold}● [ERROR]${C.reset} ${st.configError}\n`);
+    process.exit(1);
+  }
+  if (st.importWarnings && st.importWarnings.length) {
+    for (const w of st.importWarnings) {
+      console.log(`  ${C.redBold}● [WARN]${C.reset} ${w}`);
+    }
+    console.log('');
+  }
+  if (!st.servers.length) {
+    console.log(`  ${C.slate}No federated MCP servers configured yet.${C.reset}`);
+    console.log(`  ${C.slate}Add "imports" (selective opt-in with "only") or "mcpServers" entries.${C.reset}\n`);
+    return;
+  }
+  const home = os.homedir();
+  const fmtSrc = (src) => src.startsWith(home) ? '~' + src.slice(home.length) : src;
+  for (const s of st.servers) {
+    const badge = s.enabled ? `${C.voltBold}enabled${C.reset}` : `${C.slate}disabled${C.reset}`;
+    const fromTag = s.source && s.source !== mcpConfigPath ? ` ${C.slate}(imported from ${fmtSrc(s.source)})${C.reset}` : '';
+    console.log(`  - ${C.whiteBold}${s.name}${C.reset} [${s.transport}] (${badge}) prefix="${s.prefix}__"${fromTag}`);
+    if (s.error) console.log(`    ${C.redBold}error:${C.reset} ${s.error}`);
+  }
+  console.log(`\n  ${C.slate}Hot-reload without restart: call MCP tool "mcp_servers" with {"action":"reload"}.${C.reset}\n`);
+}
+
 if (subcommand === 'rotate-token') {
   const fresh = crypto.randomBytes(24).toString('hex');
   writeBridgeConfig({ authToken: fresh });
   console.log('\n' + C.voltBold + '● [ROTATED] ' + C.reset + 'New Bridge auth token saved. Restart Bridge and paste the new MCP URL ([C]) into every AI connector.\n');
+  process.exit(0);
+} else if (subcommand === 'mcp') {
+  runMcpCli(cliOptions.positionalArgs.slice(1));
   process.exit(0);
 } else if (subcommand === 'setup') {
   runSetup().catch((err) => {
