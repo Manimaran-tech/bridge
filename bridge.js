@@ -109,10 +109,13 @@ function readBridgeConfig() {
       tunnelToken: typeof parsed.tunnelToken === 'string' ? parsed.tunnelToken.trim() : '',
       publicUrl: normalizePublicUrl(parsed.publicUrl),
       authToken: typeof parsed.authToken === 'string' && /^[a-f0-9]{32,}$/i.test(parsed.authToken) ? parsed.authToken : '',
-      approvalMode: ['turbo', 'review', 'default', 'auto'].includes(parsed.approvalMode) ? parsed.approvalMode : 'default'
+      approvalMode: ['turbo', 'review', 'default', 'auto'].includes(parsed.approvalMode) ? parsed.approvalMode : 'default',
+      contextBudget: typeof parsed.contextBudget === 'number' && Number.isFinite(parsed.contextBudget) && parsed.contextBudget >= 0
+        ? Math.floor(parsed.contextBudget)
+        : null
     };
   } catch (e) {
-    return { tunnelToken: '', publicUrl: '', authToken: '', approvalMode: 'default' };
+    return { tunnelToken: '', publicUrl: '', authToken: '', approvalMode: 'default', contextBudget: null };
   }
 }
 
@@ -121,12 +124,16 @@ function writeBridgeConfig(config) {
   // Merge with what is on disk so saving one field never drops another (e.g. the auth token).
   const existing = readBridgeConfig();
   const merged = { ...existing, ...config };
-  const payload = JSON.stringify({
+  const data = {
     tunnelToken: String(merged.tunnelToken || '').trim(),
     publicUrl: normalizePublicUrl(merged.publicUrl),
     authToken: String(merged.authToken || ''),
     approvalMode: merged.approvalMode || 'default'
-  }, null, 2) + '\n';
+  };
+  if (typeof merged.contextBudget === 'number' && Number.isFinite(merged.contextBudget) && merged.contextBudget >= 0) {
+    data.contextBudget = Math.floor(merged.contextBudget);
+  }
+  const payload = JSON.stringify(data, null, 2) + '\n';
   fs.writeFileSync(bridgeConfigPath, payload, { mode: 0o600 });
   try { fs.chmodSync(bridgeConfigPath, 0o600); } catch (e) {}
 }
@@ -1310,7 +1317,11 @@ function pushLog(line) {
 function startServerProcess() {
   serverStatus = serverRestarts > 0 ? 'restarting' : 'starting';
   serverStartedAt = Date.now();
-  const child = spawn(process.execPath, [serverScript, activeProjectDir, '--http', String(bridgePort), '--token', bridgeAuthToken, '--approval-mode', approvalMode], {
+  const serverArgs = [serverScript, activeProjectDir, '--http', String(bridgePort), '--token', bridgeAuthToken, '--approval-mode', approvalMode];
+  if (bridgeConfig.contextBudget !== null && process.env.BRIDGE_CONTEXT_BUDGET === undefined) {
+    serverArgs.push('--context-budget', String(bridgeConfig.contextBudget));
+  }
+  const child = spawn(process.execPath, serverArgs, {
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'], // ipc channel carries delete/approval prompts
     windowsHide: true
   });
