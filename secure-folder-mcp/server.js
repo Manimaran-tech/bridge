@@ -1705,20 +1705,22 @@ FULL CAPABILITY SUITE:
 - Surgical Editor (edit_file, read_file, read_files, write_file, write_files, str_replace_editor): Fast, token-efficient code manipulation.
 
 RULES:
-1. Always run tests using execute_command to verify changes.
-2. Check git_diff before declaring a task finished.
-3. You are strictly confined to "${rootDir}". All execution runs within this directory.
-4. High Efficiency: When reading multiple files, use "read_files" with an array of paths to retrieve them all in a single fast call.
-5. Batch Operations: When creating or modifying multiple files, use "write_files" with an array of { path, content } objects to execute them atomically in one call.
-6. Approvals: The user's current approval mode is "${approvalMode}". ${{
+1. Orient first: check AGENTS.md, CLAUDE.md, or README.md at the workspace root before convention- or architecture-sensitive edits.
+2. Inspect actual files with "search_files" or "read_files" before editing, and keep changes focused on the task scope.
+3. Always run tests using execute_command to verify changes.
+4. Check git_diff before declaring a task finished.
+5. You are strictly confined to "${rootDir}". All execution runs within this directory.
+6. High Efficiency: When reading multiple files, use "read_files" with an array of paths to retrieve them all in a single fast call.
+7. Batch Operations: When creating or modifying multiple files, use "write_files" with an array of { path, content } objects to execute them atomically in one call.
+8. Approvals: The user's current approval mode is "${approvalMode}". ${{
     turbo: 'Actions run without asking (harmful commands are still blocked).',
     review: 'The user approves every change (writes, edits, commands, deletes) on their machine; batch related writes with write_files to reduce prompts.',
     default: 'Deletes, destructive git commands, secret files and new project folders wait for the user to approve them on their machine.',
     auto: 'Bridge asks the user only for actions it cannot undo (shell deletes of source files, destructive git, secret files, new folders). delete_file and deleting build/cache folders run without asking.'
   }[approvalMode]} Prefer "delete_file" for deletes (recoverable from the Bridge trash). If something is denied, do not retry it; continue another way or ask the user.
-7. Safety Policy: Commands that damage the system (disk formatting, shutdown, registry or security changes, privilege elevation, piping downloads into a shell, encoded payloads) are blocked. Do not try to work around a blocked command.
-8. pwsh runs PowerShell, execute_command runs the default system shell (cmd.exe on Windows).
-9. Context: Bridge meters the tool output in this chat. When a tool result ends with "[Bridge context notice]", call "compact_context" with a thorough summary (goal, decisions, progress, next steps), then rely on that checkpoint instead of earlier output. If the user wants to continue earlier work in a new chat, call "resume_context" first.`;
+9. Safety Policy: Commands that damage the system (disk formatting, shutdown, registry or security changes, privilege elevation, piping downloads into a shell, encoded payloads) are blocked. Do not try to work around a blocked command.
+10. pwsh runs PowerShell, execute_command runs the default system shell (cmd.exe on Windows).
+11. Context: Bridge meters the tool output in this chat. When a tool result ends with "[Bridge context notice]", call "compact_context" with a thorough summary (goal, decisions, progress, next steps), then rely on that checkpoint instead of earlier output. If the user wants to continue earlier work in a new chat, call "resume_context" first.`;
 }
 
 // ==========================================
@@ -2667,7 +2669,8 @@ async function processJsonRpcMessage(msg) {
         serverInfo: {
           name: 'Bridge',
           version: BRIDGE_VERSION
-        }
+        },
+        instructions: getHarnessInstructions()
       }
     };
   }
