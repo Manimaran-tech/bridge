@@ -20,8 +20,8 @@ async function makeTempWorkspace(t) {
   return { root, store };
 }
 
-function startStdioServer(t, root, store) {
-  const child = spawn(process.execPath, [SERVER_SCRIPT, root, '--approval-mode', 'turbo'], {
+function startStdioServer(t, root, store, extraArgs = []) {
+  const child = spawn(process.execPath, [SERVER_SCRIPT, root, '--approval-mode', 'turbo', ...extraArgs], {
     env: { ...process.env, BRIDGE_CONTEXT_DIR: store },
     stdio: ['pipe', 'pipe', 'ignore']
   });
@@ -136,4 +136,50 @@ test('execute_command caps huge output while keeping head and tail', async (t) =
   assert.match(res.text, /END_FAILURE_MARKER/);
   assert.match(res.text, /Output truncated:/);
   assert.ok(res.text.length < 35000, `expected capped output, got ${res.text.length}`);
+});
+
+test('--lean-tools hides duplicate aliases, syncs instructions, and detects workspace guides', async (t) => {
+  const { root, store } = await makeTempWorkspace(t);
+  await writeFile(path.join(root, 'AGENTS.md'), '# Repo rules\n');
+  const { rpc } = startStdioServer(t, root, store, ['--lean-tools']);
+
+  const init = await rpc(1, 'initialize', { protocolVersion: '2024-11-05' });
+  const instructions = init.result.instructions;
+  assert.match(instructions, /DETECTED WORKSPACE GUIDES: AGENTS\.md/);
+  assert.doesNotMatch(instructions, /\bexecute_command\b/);
+  assert.doesNotMatch(instructions, /\bpwsh\b/);
+
+  const list = await rpc(2, 'tools/list', {});
+  const names = list.result.tools.map(x => x.name);
+  for (const hidden of ['execute_command', 'pwsh', 'manage_background_job', 'plan_mode', 'read', 'write', 'edit']) {
+    assert.ok(!names.includes(hidden), `expected "${hidden}" to be hidden in --lean-tools mode`);
+  }
+  for (const kept of ['bash', 'jobs', 'manage_plan', 'read_file', 'find_files', 'edit_file']) {
+    assert.ok(names.includes(kept), `expected "${kept}" to remain exposed in --lean-tools mode`);
+  }
+});
+
+test('search_files and find_files skip .GIT case-insensitively and cap regex queries/lines', async (t) => {
+  const { root, store } = await makeTempWorkspace(t);
+  await mkdir(path.join(root, '.GIT'), { recursive: true });
+  await writeFile(path.join(root, '.GIT', 'config'), 'UPPER_GIT_SECRET\n');
+  await writeFile(path.join(root, 'bundle.js'), 'x'.repeat(5000) + 'TAIL_NEEDLE\n');
+  await writeFile(path.join(root, 'normal.js'), 'HEAD_NEEDLE\n');
+
+  const { rpc, call } = startStdioServer(t, root, store);
+  await rpc(1, 'initialize', { protocolVersion: '2024-11-05' });
+
+  const findUpper = await call(2, 'find_files', { pattern: 'config', include_hidden: true });
+  assert.doesNotMatch(findUpper.text, /\.GIT\/config/i);
+
+  const searchUpper = await call(3, 'search_files', { query: 'UPPER_GIT_SECRET', include_hidden: true });
+  assert.match(searchUpper.text, /No matches found/);
+
+  const tooLong = await call(4, 'search_files', { query: 'a'.repeat(501), regex: true });
+  assert.equal(tooLong.isError, true);
+  assert.match(tooLong.text, /max 500 characters/i);
+
+  const cappedLine = await call(5, 'search_files', { query: 'HEAD_NEEDLE|TAIL_NEEDLE', regex: true });
+  assert.match(cappedLine.text, /normal\.js:1:/);
+  assert.doesNotMatch(cappedLine.text, /bundle\.js/);
 });

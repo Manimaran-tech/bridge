@@ -77,6 +77,7 @@ const activeProcesses = new Map(); // id ('cmd-n' | 'job-n') -> process record f
 const sessionFileChanges = new Map(); // relPath -> session change summary for snapshot-request
 let sessionChangeBytes = 0;
 let contextBudgetFromCli = null;
+let leanTools = process.env.BRIDGE_LEAN_TOOLS === '1';
 
 for (let i = 0; i < args.length; i++) {
   const arg = args[i];
@@ -98,6 +99,8 @@ for (let i = 0; i < args.length; i++) {
     contextBudgetFromCli = parseInt(args[++i], 10);
   } else if (arg.startsWith('--context-budget=')) {
     contextBudgetFromCli = parseInt(arg.split('=')[1], 10);
+  } else if (arg === '--lean-tools') {
+    leanTools = true;
   } else if (arg === '--disable-shell') {
     disableShell = true;
   } else if (!arg.startsWith('-') && !rootDir) {
@@ -1832,30 +1835,78 @@ const contextCompactor = createContextCompactor({
   budgetTokens: Number.isFinite(contextBudgetFromCli) ? contextBudgetFromCli : undefined
 });
 
+const LEAN_HIDDEN_TOOLS = new Set([
+  'execute_command', 'pwsh', 'manage_background_job', 'plan_mode', 'read', 'write', 'edit'
+]);
+
+function getExposedTools() {
+  return leanTools ? tools.filter(t => !LEAN_HIDDEN_TOOLS.has(t.name)) : tools;
+}
+
+const WORKSPACE_GUIDE_CANDIDATES = [
+  'AGENTS.md',
+  'CLAUDE.md',
+  '.cursorrules',
+  '.github/copilot-instructions.md',
+  'GEMINI.md',
+  'README.md'
+];
+
+function detectWorkspaceGuides(dir) {
+  const found = [];
+  for (const rel of WORKSPACE_GUIDE_CANDIDATES) {
+    try {
+      const full = path.join(dir, rel);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) found.push(rel);
+    } catch (e) {}
+  }
+  return found;
+}
+
 function getHarnessInstructions() {
-  return `You are operating as an autonomous software engineering agent running inside the Bridge local coding harness environment.
-
-ACTIVE WORKSPACE:
-Directory: "${rootDir}"
-
-FULL CAPABILITY SUITE:
-- Subprocess Execution (execute_command, pwsh, bash): Run linters, unit tests (pytest, npm test), and build tools.
+  const guides = detectWorkspaceGuides(rootDir);
+  const guidesLine = guides.length ? `\nDETECTED WORKSPACE GUIDES: ${guides.join(', ')}` : '';
+  const capabilities = leanTools
+    ? `- Subprocess Execution (bash): Run linters, unit tests (pytest, npm test), and build tools.
+- Background Services (jobs): Run local servers in background and inspect logs.
+- Dependency Analyzer (inspect_dependencies): Check package.json / requirements.txt to know the tech stack.
+- Git Tracking (git_status, git_diff): Inspect and verify all changes.
+- Atomic Undo (revert_file): Roll back changes if an edit introduced a bug.
+- Web Docs (fetch_web_documentation): Query external API docs when needed.
+- Plan Checklist (manage_plan): Track multi-step tasks.
+- Surgical Editor (edit_file, read_file, read_files, write_file, write_files, str_replace_editor, find_files): Fast, token-efficient code manipulation.`
+    : `- Subprocess Execution (execute_command, pwsh, bash): Run linters, unit tests (pytest, npm test), and build tools.
 - Background Services (manage_background_job, jobs): Run local servers in background and inspect logs.
 - Dependency Analyzer (inspect_dependencies): Check package.json / requirements.txt to know the tech stack.
 - Git Tracking (git_status, git_diff): Inspect and verify all changes.
 - Atomic Undo (revert_file): Roll back changes if an edit introduced a bug.
 - Web Docs (fetch_web_documentation): Query external API docs when needed.
 - Plan Checklist (manage_plan, plan_mode): Track multi-step tasks.
-- Surgical Editor (edit_file, read_file, read_files, write_file, write_files, str_replace_editor): Fast, token-efficient code manipulation.
+- Surgical Editor (edit_file, read_file, read_files, write_file, write_files, str_replace_editor): Fast, token-efficient code manipulation.`;
+  const runToolName = leanTools ? 'bash' : 'execute_command';
+  const shellRule = leanTools
+    ? '10. bash runs the system shell inside the workspace.'
+    : '10. pwsh runs PowerShell, execute_command runs the default system shell (cmd.exe on Windows).';
+  const orientHint = guides.length
+    ? `1. Orient first: check ${guides.join(', ')} at the workspace root before convention- or architecture-sensitive edits.`
+    : '1. Orient first: check AGENTS.md, CLAUDE.md, or README.md at the workspace root before convention- or architecture-sensitive edits.';
+
+  return `You are operating as an autonomous software engineering agent running inside the Bridge local coding harness environment.
+
+ACTIVE WORKSPACE:
+Directory: "${rootDir}"${guidesLine}
+
+FULL CAPABILITY SUITE:
+${capabilities}
 
 RULES:
-1. Orient first: check AGENTS.md, CLAUDE.md, or README.md at the workspace root before convention- or architecture-sensitive edits.
+${orientHint}
 2. Inspect actual files with "search_files" or "read_files" before editing, and keep changes focused on the task scope.
-3. Always run tests using execute_command to verify changes.
+3. Always run tests using ${runToolName} to verify changes.
 4. Check git_diff before declaring a task finished.
 5. You are strictly confined to "${rootDir}". All execution runs within this directory.
 6. High Efficiency: When reading multiple files, use "read_files" with an array of paths to retrieve them all in a single fast call.
-7. Batch Operations: When creating or modifying multiple files, use "write_files" with an array of { path, content } objects to execute them atomically in one call.
+7. Batch Operations: When creating or modifying multiple files, use "write_files" with an array of { path, content } objects to execute them atomically in one call; for multiple edits in one file, pass an "edits" array to "edit_file".
 8. Approvals: The user's current approval mode is "${approvalMode}". ${{
     turbo: 'Actions run without asking (harmful commands are still blocked).',
     review: 'The user approves every change (writes, edits, commands, deletes) on their machine; batch related writes with write_files to reduce prompts.',
@@ -1863,7 +1914,7 @@ RULES:
     auto: 'Bridge asks the user only for actions it cannot undo (shell deletes of source files, destructive git, secret files, new folders). delete_file and deleting build/cache folders run without asking.'
   }[approvalMode]} Prefer "delete_file" for deletes (recoverable from the Bridge trash). If something is denied, do not retry it; continue another way or ask the user.
 9. Safety Policy: Commands that damage the system (disk formatting, shutdown, registry or security changes, privilege elevation, piping downloads into a shell, encoded payloads) are blocked. Do not try to work around a blocked command.
-10. pwsh runs PowerShell, execute_command runs the default system shell (cmd.exe on Windows).
+${shellRule}
 11. Context: Bridge meters the tool output in this chat. When a tool result ends with "[Bridge context notice]", call "compact_context" with a thorough summary (goal, decisions, progress, next steps), then rely on that checkpoint instead of earlier output. If the user wants to continue earlier work in a new chat, call "resume_context" first.`;
 }
 
@@ -2751,13 +2802,17 @@ async function handleToolCall(name, args, sessionId = 'default') {
       if (!query || typeof query !== 'string') throw new Error('query parameter is required.');
       let matcher;
       if (useRegex) {
+        if (query.length > 500) {
+          throw new Error('Regex query too long (max 500 characters).');
+        }
         let re;
         try {
           re = new RegExp(query, caseSensitive ? '' : 'i');
         } catch (err) {
           throw new Error(`Invalid regex "${query}": ${err.message}`);
         }
-        matcher = (line) => re.test(line);
+        const MAX_REGEX_LINE_CHARS = 4096;
+        matcher = (line) => re.test(line.length > MAX_REGEX_LINE_CHARS ? line.slice(0, MAX_REGEX_LINE_CHARS) : line);
       } else {
         const needle = caseSensitive ? query : query.toLowerCase();
         matcher = (line) => (caseSensitive ? line : line.toLowerCase()).includes(needle);
@@ -2779,7 +2834,7 @@ async function handleToolCall(name, args, sessionId = 'default') {
             if (matches.length >= maxResults) truncated = true;
             break;
           }
-          if (entry.name === '.git') continue;
+          if (entry.name.toLowerCase() === '.git') continue;
           if (!includeHidden && entry.name.startsWith('.')) continue;
           // Never follow links: a link inside the project could point at files outside it.
           if (entry.isSymbolicLink()) continue;
@@ -2854,7 +2909,7 @@ async function handleToolCall(name, args, sessionId = 'default') {
             truncated = true;
             break;
           }
-          if (entry.name === '.git') continue;
+          if (entry.name.toLowerCase() === '.git') continue;
           if (!includeHidden && entry.name.startsWith('.')) continue;
           if (entry.isSymbolicLink()) continue;
           if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
@@ -2948,7 +3003,7 @@ async function processJsonRpcMessage(msg, sessionId = 'default') {
   }
 
   if (method === 'tools/list') {
-    return { jsonrpc: '2.0', id, result: { tools } };
+    return { jsonrpc: '2.0', id, result: { tools: getExposedTools() } };
   }
 
   if (method === 'tools/call') {
@@ -3203,14 +3258,15 @@ function startHttpServer(port) {
         return;
       }
 
+      const exposedTools = getExposedTools();
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         status: 'online',
         service: 'Bridge Universal MCP Suite',
         protocolVersion: '2024-11-05',
         activeProject: rootDir,
-        toolsCount: tools.length,
-        tools: tools.map(t => t.name)
+        toolsCount: exposedTools.length,
+        tools: exposedTools.map(t => t.name)
       }, null, 2));
       return;
     }
@@ -3237,7 +3293,7 @@ function startHttpServer(port) {
                     schema: {
                       type: 'object',
                       properties: {
-                        name: { type: 'string', enum: tools.map(t => t.name) },
+                        name: { type: 'string', enum: getExposedTools().map(t => t.name) },
                         arguments: { type: 'object' }
                       },
                       required: ['name', 'arguments']
@@ -3274,7 +3330,7 @@ function startHttpServer(port) {
       res.end(JSON.stringify({
         status: 'online',
         activeProject: rootDir,
-        toolsCount: tools.length,
+        toolsCount: getExposedTools().length,
         activeSseSessions: sseSessions.size,
         isReadOnly: isReadOnly,
         uptime: process.uptime()
@@ -3455,7 +3511,7 @@ function startHttpServer(port) {
     }
 
     if (req.method === 'DELETE' && (url.pathname === '/mcp' || url.pathname === '/' || url.pathname === '/sse')) {
-      const sid = String(req.headers['mcp-session-id'] || url.searchParams.get('sessionId') || '').trim();
+      const sid = String(req.headers['mcp-session-id'] || url.searchParams.get('sessionId') || '').trim().slice(0, 128);
       if (sid && sseSessions.has(sid)) {
         const entry = sseSessions.get(sid);
         clearInterval(entry.keepAlive);
@@ -3464,6 +3520,7 @@ function startHttpServer(port) {
       }
       if (sid && sid !== 'default') {
         plansBySession.delete(sid);
+        contextCompactor.clearSession(sid);
       }
       appendRequestLog(`[SESSION-DELETE] ${new Date().toISOString()} DELETE ${url.pathname}${sid ? ' session=' + sid.slice(0, 16) : ''}\n`);
       res.writeHead(204);

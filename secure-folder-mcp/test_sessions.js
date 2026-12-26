@@ -180,4 +180,18 @@ test('HTTP MCP issues Mcp-Session-Id and isolates concurrent task ID prefixes', 
   });
   assert.equal(await delStatus(null, initRes.headers['mcp-session-id']), 401);
   assert.equal(await delStatus(`Bearer ${token}`, initRes.headers['mcp-session-id']), 204);
+
+  // DELETE /mcp clears both plan and contextCompactor state for long session IDs (>128 chars)
+  const longSid = 's'.repeat(160);
+  const longHeavy = await httpRpc(port, token, {
+    jsonrpc: '2.0', id: 'long-1', method: 'tools/call',
+    params: { name: 'write_file', arguments: { path: 'long.txt', content: 'q'.repeat(900) } }
+  }, { 'Mcp-Session-Id': longSid });
+  assert.match(longHeavy.body.result.content[0].text, /Bridge context notice: URGENT/);
+  assert.equal(await delStatus(`Bearer ${token}`, longSid), 204);
+  const afterDel = await httpRpc(port, token, {
+    jsonrpc: '2.0', id: 'long-2', method: 'tools/call',
+    params: { name: 'manage_plan', arguments: { action: 'get' } }
+  }, { 'Mcp-Session-Id': longSid });
+  assert.doesNotMatch(afterDel.body.result.content[0].text, /Bridge context notice/);
 });
