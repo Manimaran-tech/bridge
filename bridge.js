@@ -112,10 +112,11 @@ function readBridgeConfig() {
       approvalMode: ['turbo', 'review', 'default', 'auto'].includes(parsed.approvalMode) ? parsed.approvalMode : 'default',
       contextBudget: typeof parsed.contextBudget === 'number' && Number.isFinite(parsed.contextBudget) && parsed.contextBudget >= 0
         ? Math.floor(parsed.contextBudget)
-        : null
+        : null,
+      leanTools: Boolean(parsed.leanTools)
     };
   } catch (e) {
-    return { tunnelToken: '', publicUrl: '', authToken: '', approvalMode: 'default', contextBudget: null };
+    return { tunnelToken: '', publicUrl: '', authToken: '', approvalMode: 'default', contextBudget: null, leanTools: false };
   }
 }
 
@@ -132,6 +133,9 @@ function writeBridgeConfig(config) {
   };
   if (typeof merged.contextBudget === 'number' && Number.isFinite(merged.contextBudget) && merged.contextBudget >= 0) {
     data.contextBudget = Math.floor(merged.contextBudget);
+  }
+  if (merged.leanTools) {
+    data.leanTools = true;
   }
   const payload = JSON.stringify(data, null, 2) + '\n';
   fs.writeFileSync(bridgeConfigPath, payload, { mode: 0o600 });
@@ -1320,6 +1324,9 @@ function startServerProcess() {
   const serverArgs = [serverScript, activeProjectDir, '--http', String(bridgePort), '--token', bridgeAuthToken, '--approval-mode', approvalMode];
   if (bridgeConfig.contextBudget !== null && process.env.BRIDGE_CONTEXT_BUDGET === undefined) {
     serverArgs.push('--context-budget', String(bridgeConfig.contextBudget));
+  }
+  if (cliOptions.leanTools || bridgeConfig.leanTools || process.env.BRIDGE_LEAN_TOOLS === '1') {
+    serverArgs.push('--lean-tools');
   }
   const child = spawn(process.execPath, serverArgs, {
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'], // ipc channel carries delete/approval prompts

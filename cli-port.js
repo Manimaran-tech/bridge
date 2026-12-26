@@ -29,6 +29,7 @@ function parseCliArgs(argv = [], env = process.env) {
   let skipAnimation = false;
   let isLaunchFromBat = false;
   let showHelp = false;
+  let leanTools = env && String(env.BRIDGE_LEAN_TOOLS || '').trim() === '1';
   let endOfFlags = false;
   const positionalArgs = [];
 
@@ -51,6 +52,8 @@ function parseCliArgs(argv = [], env = process.env) {
       isLaunchFromBat = true;
     } else if (arg === '--no-animation' || arg === '--fast') {
       skipAnimation = true;
+    } else if (arg === '--lean-tools') {
+      leanTools = true;
     } else if (arg === '--port' || arg === '-p') {
       if (i + 1 >= argv.length) {
         throw new Error(`Missing value for ${arg}. Expected an integer between 1 and 65535.`);
@@ -110,6 +113,7 @@ function parseCliArgs(argv = [], env = process.env) {
     skipAnimation,
     isLaunchFromBat,
     showHelp,
+    leanTools,
     positionalArgs,
     subcommand,
     projectArg
@@ -132,6 +136,7 @@ function formatCliHelp(version = '') {
     'Options:',
     '  -p, --port <port>                 Local MCP HTTP port (1-65535, default: 3000; fails if busy)',
     '      --mode=<mode>                 Approval mode: turbo, review, default, auto',
+    '      --lean-tools                  Hide duplicate legacy tool aliases to reduce schema overhead',
     '      --fast                        Skip startup crossing animation (alias: --no-animation)',
     '      --tunnel-health-interval <s>  Quick-tunnel probe interval in seconds (default: 30; 0 disables)',
     '      --no-tunnel-health-check      Disable periodic quick-tunnel health probing',
@@ -141,6 +146,7 @@ function formatCliHelp(version = '') {
     '  BRIDGE_PORT                       Default local MCP port (overridden by --port / -p)',
     '  BRIDGE_TOKEN                      Custom Bearer authentication token',
     '  BRIDGE_HOST                       Bind host for local MCP server (default: 127.0.0.1)',
+    '  BRIDGE_LEAN_TOOLS                 Set to 1 to hide duplicate legacy tool aliases',
     '  BRIDGE_TUNNEL_HEALTH_INTERVAL_MS  Quick-tunnel health probe interval in ms (0 disables)',
     ''
   ].join('\n');

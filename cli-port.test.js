@@ -340,3 +340,11 @@ test('bridge.js detects ports occupied on IPv6 loopback (::1)', async (t) => {
   assert.equal(run.status, 1);
   assert.match(run.stderr, new RegExp(`PORT BUSY.*Port ${busyPort}`));
 });
+
+test('parseCliArgs and formatCliHelp support --lean-tools and BRIDGE_LEAN_TOOLS', () => {
+  assert.equal(parseCliArgs([], {}).leanTools, false);
+  assert.equal(parseCliArgs(['--lean-tools'], {}).leanTools, true);
+  assert.equal(parseCliArgs([], { BRIDGE_LEAN_TOOLS: '1' }).leanTools, true);
+  assert.match(formatCliHelp('1.2.1'), /--lean-tools/);
+  assert.match(formatCliHelp('1.2.1'), /BRIDGE_LEAN_TOOLS/);
+});

@@ -329,11 +329,19 @@ function createContextCompactor(options = {}) {
     return `Resuming from checkpoint ${id}. Continue the work from "Next steps"; verify the current state (git_status, read only the files you need) before editing.\n\n` + md;
   }
 
+  function clearSession(sessionId) {
+    const key = normalizeSessionId(sessionId);
+    if (key !== 'default') {
+      sessions.delete(key);
+    }
+  }
+
   return {
     recordCall,
     compact,
     resume,
     usage,
+    clearSession,
     listCheckpoints,
     setBudget(tokens) { if (Number.isFinite(tokens) && tokens >= 0) budgetTokens = tokens; },
     get storeDir() { return storeDir(); }
