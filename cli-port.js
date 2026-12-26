@@ -99,7 +99,7 @@ function parseCliArgs(argv = [], env = process.env) {
   }
 
   const subcommand = positionalArgs[0] ? positionalArgs[0].toLowerCase() : '';
-  const projectArg = positionalArgs[0] && subcommand !== 'setup' && subcommand !== 'rotate-token'
+  const projectArg = positionalArgs[0] && subcommand !== 'setup' && subcommand !== 'rotate-token' && subcommand !== 'mcp'
     ? positionalArgs[0]
     : null;
 
@@ -128,6 +128,7 @@ function formatCliHelp(version = '') {
     '  bridge [folder] [options]',
     '  bridge setup [--port <port>]',
     '  bridge rotate-token',
+    '  bridge mcp [init]',
     '',
     'Options:',
     '  -p, --port <port>                 Local MCP HTTP port (1-65535, default: 3000; fails if busy)',
