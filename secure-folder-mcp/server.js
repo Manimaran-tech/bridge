@@ -31,7 +31,7 @@ const BRIDGE_VERSION = (() => {
   }
   return '0.0.0';
 })();
-const { exec, spawn, execSync } = require('child_process');
+const { exec, execFile, spawn, execSync } = require('child_process');
 const { createContextCompactor } = require('./context-compactor');
 
 // ==========================================
@@ -1974,14 +1974,14 @@ async function handleToolCall(name, args) {
 
     // --- 3. Git Tools ---
     case 'git_diff': {
-      let cmd = 'git diff';
+      const gitArgs = ['diff'];
       if (args.file_path) {
         const resolved = validateAndResolve(args.file_path);
         const rel = path.relative(rootDir, resolved);
-        cmd = `git diff -- "${rel}"`;
+        gitArgs.push('--', rel);
       }
       return new Promise((resolve) => {
-        exec(cmd, { cwd: rootDir, timeout: 15000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+        execFile('git', gitArgs, { cwd: rootDir, timeout: 15000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
           if (error && !stdout) {
             resolve(`Git diff unavailable: ${stderr || error.message}`);
           } else {
@@ -1996,7 +1996,7 @@ async function handleToolCall(name, args) {
 
     case 'git_status': {
       return new Promise((resolve) => {
-        exec('git status --short --branch', { cwd: rootDir, timeout: 10000 }, (error, stdout, stderr) => {
+        execFile('git', ['status', '--short', '--branch'], { cwd: rootDir, timeout: 10000, windowsHide: true }, (error, stdout, stderr) => {
           if (error && !stdout) {
             resolve(`Git status unavailable (not a git repository): ${stderr || error.message}`);
           } else {
